@@ -49,6 +49,7 @@ nothing, and that the test fails if the restriction is removed.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,6 +63,8 @@ from app.services.absence import (
     TOO_LITTLE_HISTORY,
     absent,
 )
+
+_logger = logging.getLogger(__name__)
 
 #: The five states. Ordered worst-known-first for a UI that sorts by concern;
 #: `not_implemented` last because it is not a fault, it is an absence of
@@ -412,6 +415,18 @@ class ToolSpec:
     #: integration that is not kept there. The UI uses this to decide whether
     #: to offer a form at all.
     managed: str = "credential_store"
+    #: For a deployment-managed tool, how to tell whether **this tenant**
+    #: has deployment configuration — not whether the deployment has any.
+    #:
+    #: `managed: "deployment"` was read as "configured for everyone", which
+    #: is how the page came to report OpenSearch configured for all 6 tenants
+    #: when 1 could be queried. The declaring module supplies the predicate,
+    #: because it owns the resolver the alert path itself obeys.
+    #:
+    #: `None` means the tool makes no per-tenant claim, and the deployment
+    #: answer stands for every tenant — which is correct for a tool whose
+    #: configuration genuinely is one global value.
+    tenant_configured: Any = None
     #: How often this integration should produce a result, in hours. Declared
     #: by the integration, because only it knows. `None` means "no claim",
     #: and `continuity()` then reports the last success without a verdict —
@@ -529,6 +544,7 @@ def catalogue() -> dict[str, ToolSpec]:
             label=str(decl["label"]),
             category=str(decl["category"]),
             managed=str(decl.get("managed") or "deployment"),
+            tenant_configured=decl.get("tenant_configured"),
             expected_interval_hours=decl.get("expected_interval_hours"),
             direction_expectations=dict(
                 decl.get("direction_expectations") or {}),
@@ -742,12 +758,24 @@ def _state_for_direction(row: Any, direction: str) -> dict[str, Any]:
     return out
 
 
-def status_of(spec: ToolSpec | None, row: Any, tool: str) -> dict[str, Any]:
+def status_of(
+    spec: ToolSpec | None, row: Any, tool: str, *, tenant_id: str | None
+) -> dict[str, Any]:
     """The full per-direction status of one tenant × tool.
 
     `spec is None` means no connector implements this tool — the state that
     is true of every EDR in this platform today, so the page has to render it
     sensibly rather than treat it as an error.
+
+    `tenant_id` is a **required** keyword, and it is required rather than
+    defaulted because of what it is for. A deployment-managed tool can be
+    configured per tenant — OpenSearch is, one `OPENSEARCH_TENANT_<ID>_*`
+    group each — and without the tenant this function answered a per-tenant
+    question with a deployment-wide fact: configured, for all 6 tenants, when
+    1 could be queried. A default of `None` would let any caller reach that
+    answer by forgetting an argument, which is the shape of control this
+    codebase keeps finding broken. Pass `None` explicitly to ask the
+    deployment-wide question on purpose.
     """
     if spec is None:
         return {
@@ -772,6 +800,57 @@ def status_of(spec: ToolSpec | None, row: Any, tool: str) -> dict[str, Any]:
     # offered — flipped this back to credential-store rules and the false
     # claim that a credential is stored.
     if spec.managed == "deployment":
+        # Deployment-managed, but configured per tenant: ask the resolver the
+        # declaring module supplied, which is the same one the alert run
+        # obeys. Without this the answer was the deployment's, not this
+        # client's, and the page promised a log store that `collect_for_alert`
+        # then refused by name.
+        #
+        # Only when a tenant is named. `tenant_id=None` is the deployment-wide
+        # question, asked on purpose, and it keeps its old answer.
+        if tenant_id is not None and spec.tenant_configured is not None:
+            try:
+                tenant_has_it = bool(spec.tenant_configured(tenant_id))
+            except Exception as exc:  # noqa: BLE001
+                # A resolver that raises is not evidence of absence. Saying
+                # "not configured" here would be a check failure reported as
+                # a fact about the tenant.
+                _logger.warning(
+                    "Per-tenant configuration for %s/%s could not be resolved: %s",
+                    spec.tool, tenant_id, exc,
+                )
+                tenant_has_it = True
+            if not tenant_has_it:
+                reason = absent(
+                    OUT_OF_SCOPE,
+                    (
+                        f"No deployment configuration for tenant "
+                        f"{tenant_id!r}. This tool is configured per tenant "
+                        f"in the deployment's environment, and this client "
+                        f"has no entry — so nothing can query it for them "
+                        f"until one is added."
+                    ),
+                    raw=f"{spec.tool}/{tenant_id}",
+                ).as_json()
+                return {
+                    "tool": spec.tool,
+                    "label": spec.label,
+                    "category": spec.category,
+                    "managed": spec.managed,
+                    "overall": NOT_CONFIGURED,
+                    "directions": {
+                        d: {
+                            "state": NOT_CONFIGURED,
+                            "checked_at": None,
+                            "reason": reason["reason"],
+                        }
+                        for d in spec.directions
+                    },
+                    "configured": False,
+                    "secret_set": None,
+                    "stray_credential_row": bool(row is not None) or None,
+                    "note": reason,
+                }
         # No `tenant_integrations` row, and there never will be: this
         # integration is configured from the deployment. Judging it by
         # credential rules produced `configured_unverified`, whose meaning is
@@ -937,7 +1016,7 @@ async def for_tenant(
 
     tools = []
     for t in sorted(cat):
-        entry = status_of(cat.get(t), rows.get(t), t)
+        entry = status_of(cat.get(t), rows.get(t), t, tenant_id=tenant_id)
         # The fact that splits "never worked" from "worked until Monday".
         # Attached to every tool, because the state it upgrades is
         # `not_configured` — the one a vanished configuration produces, and
@@ -968,7 +1047,8 @@ async def for_tenant(
     # removed while its configuration remains. Surfaced rather than hidden,
     # because a stored credential nothing can use is worth knowing about.
     orphans = [
-        status_of(None, rows[t], t) for t in sorted(rows) if t not in cat
+        status_of(None, rows[t], t, tenant_id=tenant_id)
+        for t in sorted(rows) if t not in cat
     ]
     return {
         "tenant_id": tenant_id,
@@ -1013,7 +1093,7 @@ async def matrix(
         row_for = by_tenant.get(tid, {})
         cells[tid] = {}
         for tool in sorted(cat):
-            entry = status_of(cat.get(tool), row_for.get(tool), tool)
+            entry = status_of(cat.get(tool), row_for.get(tool), tool, tenant_id=tid)
             last = await last_success_for(db, tid, tool, row_for.get(tool))
             entry["continuity"] = continuity(
                 state=entry["overall"], last_succeeded_at=last,

@@ -456,6 +456,81 @@ def _tenant_json(row: Any, *, changed: bool) -> dict[str, Any]:
     }
 
 
+# Declared here, beside the other `/tenants/...` routes and far above
+# `GET /{run_id}`, because that one is a catch-all: registered first it would
+# match "tenants" as a run id and this endpoint would 404 or 422 while looking
+# present in the source.
+@router.get("/tenants")
+async def selectable_tenants_for_submission(
+    db: DBSession,
+    http_request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """The clients this caller may file an alert against, and what will run.
+
+    The submission form asks one question — "if I pick this client, what
+    happens to the alert?" — and it needs the answer *before* submitting,
+    because the honest answer for most clients is "the alert is investigated
+    from its body alone".
+
+    Both halves are existing answers, composed rather than recomputed:
+
+    * which tenants are selectable — `_selectable_tenants`, the same scoped
+      list the runs page builds its filter from, so a client-restricted
+      caller cannot discover a client here that the filter hides.
+    * what each has — `integration_status_service.matrix`, the catalogue
+      derived from the connectors themselves. A second answer to "is the log
+      store usable for this client" is exactly what made the status page
+      promise OpenSearch to all 6 tenants when 1 could be queried.
+
+    `siem_query` is called out on its own because it is the one tool whose
+    absence changes what the investigation *is*: without it there is no estate
+    context and no query agent, only the alert body and the global enrichment
+    that every client shares.
+    """
+    from app.services import integration_status_service as integrations
+
+    scope = _scope(http_request)
+    # `_selectable_tenants` answers a *filter's* question, and the filter has
+    # one option that is not a client: `__unassigned__`, the runs that name
+    # nobody. Offering it here would let an analyst file an alert against it,
+    # and `_provision_tenant` would then mint a customer row literally called
+    # `__unassigned__` on first use. It is dropped rather than renamed,
+    # because "no client" is already this list's empty selection.
+    options = [
+        option for option in await _selectable_tenants(db, http_request)
+        if option.get("tenant_id") != tenant_scope.UNASSIGNED
+    ]
+    try:
+        grid = await integrations.matrix(db, scope=scope)
+    except Exception as exc:  # noqa: BLE001
+        # The tool grid is the advisory half. A caller must still be able to
+        # pick a client when it cannot be built, and must be told that the
+        # tools column is missing rather than shown an empty one — an empty
+        # column reads as "no tools", which is a different claim.
+        logger.warning("Tool availability for the submission form failed: %s", exc)
+        return {
+            "tenants": options,
+            "tools_available": False,
+            "tools_unavailable_reason": (
+                "The per-client tool list could not be built, so what each "
+                "client has is unknown here. Submission is unaffected."
+            ),
+        }
+
+    cells = grid.get("cells") or {}
+    for option in options:
+        cell = cells.get(option["tenant_id"]) or {}
+        siem = cell.get("opensearch") or {}
+        option["siem_query"] = bool(siem.get("configured"))
+        option["siem_state"] = siem.get("overall")
+        # Only the tools this client actually has, named. Not a count: a count
+        # tells nobody which client loses the estate context.
+        option["tools"] = sorted(
+            tool for tool, entry in cell.items() if entry.get("configured")
+        )
+    return {"tenants": options, "tools_available": True}
+
+
 @router.get("/tenants/{tenant_id}/events")
 async def tenant_events(
     tenant_id: str,

@@ -2,7 +2,13 @@
 
 import React, { useEffect, useState, useRef } from "react";
 import { createPortal } from "react-dom";
-import { extractAlertIndicators, getProxyCountries, uploadReferenceImage } from "@/lib/api";
+import {
+  extractAlertIndicators,
+  getProxyCountries,
+  listSubmissionTenants,
+  uploadReferenceImage,
+  type SubmissionTenant,
+} from "@/lib/api";
 import type { AlertExtractionResult, InvestigationInputType } from "@/lib/types";
 
 interface Props {
@@ -17,6 +23,10 @@ interface Props {
     fileToUpload?: File,
     proxyCountry?: string,
     useResidentialProxy?: boolean,
+    /** Which client the alert belongs to. Alert bodies only — the server
+     *  takes it from the URL path, never from the alert text, because the
+     *  text is attacker-influenced and must not pick its own client. */
+    tenantId?: string,
   ) => void;
   loading: boolean;
 }
@@ -109,6 +119,12 @@ export default function InvestigationInput({ onSubmit, loading }: Props) {
   const [proxyCountrySearch, setProxyCountrySearch] = useState("");
   const [showProxyPrompt, setShowProxyPrompt] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const [tenants, setTenants] = useState<SubmissionTenant[]>([]);
+  const [tenantId, setTenantId] = useState("");
+  // Why the tool column is missing, when it is. Rendered instead of an empty
+  // list: an empty list reads as "this client has no tools", which is a
+  // different claim from "we could not find out".
+  const [tenantsNote, setTenantsNote] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const sampleFileRef = useRef<HTMLInputElement>(null);
@@ -129,6 +145,39 @@ export default function InvestigationInput({ onSubmit, loading }: Props) {
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  // The clients this analyst may file an alert against. Fetched when the
+  // alert-body tab is opened rather than on mount, because every other
+  // observable type ignores it.
+  useEffect(() => {
+    if (!isAlertBody || tenants.length > 0) return;
+    let cancelled = false;
+    listSubmissionTenants()
+      .then((data) => {
+        if (cancelled) return;
+        setTenants(data.tenants || []);
+        setTenantsNote(
+          data.tools_available === false
+            ? data.tools_unavailable_reason ||
+              "What each client has could not be read. Submission is unaffected."
+            : null,
+        );
+      })
+      .catch((e: any) => {
+        if (cancelled) return;
+        // Not an empty list: no clients and "we could not ask" are different
+        // states, and showing an empty dropdown for the second one would
+        // silently remove the choice rather than report it.
+        setTenants([]);
+        setTenantsNote(
+          `The client list could not be loaded (${e?.message || "unknown error"}). ` +
+            "The alert can still be submitted without naming one.",
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAlertBody, tenants.length]);
 
   useEffect(() => {
     if (!showProxyPrompt) return;
@@ -226,6 +275,7 @@ export default function InvestigationInput({ onSubmit, loading }: Props) {
       fileToUpload || undefined,
       selectedProxyCountry || undefined,
       useResidentialProxy,
+      isAlertBody ? tenantId || undefined : undefined,
     );
   };
 
@@ -487,6 +537,112 @@ export default function InvestigationInput({ onSubmit, loading }: Props) {
           );
         })}
       </div>
+
+      {/* ── Which client this alert belongs to ──
+          Only for an alert body. It decides what the investigation can do:
+          with a log store configured for that client the alert is placed
+          against its estate; without one it is investigated from its body and
+          the enrichment every client shares. Said here, before submitting,
+          rather than discovered on the run page. */}
+      {isAlertBody && (
+        <div style={{ marginBottom: 12 }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 10,
+              alignItems: "center",
+              flexWrap: "wrap" as const,
+            }}
+          >
+            <label
+              htmlFor="alert-tenant"
+              style={{
+                fontSize: 11,
+                fontFamily: "var(--font-mono)",
+                letterSpacing: "0.03em",
+                color: "var(--text-dim)",
+                textTransform: "uppercase" as const,
+              }}
+            >
+              Client
+            </label>
+            <select
+              id="alert-tenant"
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+              style={{
+                ...inputBase,
+                width: "auto",
+                minWidth: 220,
+                padding: "8px 12px",
+                fontSize: 12,
+              }}
+            >
+              {/* An explicit "not stated" rather than a pre-selected first
+                  client: filing an alert against the wrong customer is worse
+                  than filing it against none, and a default would make the
+                  commonest mistake the silent one. */}
+              <option value="">Not stated — investigate the body only</option>
+              {tenants.map((t) => (
+                <option key={t.tenant_id} value={t.tenant_id}>
+                  {t.name || t.tenant_id}
+                  {t.provisional ? " (unconfirmed)" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {tenantsNote && (
+            <div
+              style={{
+                marginTop: 8,
+                fontSize: 11,
+                fontFamily: "var(--font-mono)",
+                color: "var(--warning, #d08b26)",
+              }}
+            >
+              {tenantsNote}
+            </div>
+          )}
+
+          {!tenantsNote && tenantId && (
+            <div
+              style={{
+                marginTop: 8,
+                fontSize: 11,
+                fontFamily: "var(--font-mono)",
+                color: "var(--text-dim)",
+                lineHeight: 1.6,
+              }}
+            >
+              {(() => {
+                const chosen = tenants.find((t) => t.tenant_id === tenantId);
+                if (!chosen) return null;
+                if (chosen.siem_query) {
+                  return (
+                    <>
+                      Log store configured — the alert will be placed against
+                      this client&apos;s estate
+                      {chosen.tools && chosen.tools.length > 1
+                        ? ` (${chosen.tools.join(", ")})`
+                        : ""}
+                      .
+                    </>
+                  );
+                }
+                return (
+                  <>
+                    No log store is configured for this client, so there is no
+                    estate context to retrieve. The alert is accepted and
+                    investigated from its body and the shared threat
+                    intelligence.
+                  </>
+                );
+              })()}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── Main input or file drop ── */}
       <div style={{ display: "flex", gap: 12, alignItems: isAlertBody ? "flex-start" : "center" }}>

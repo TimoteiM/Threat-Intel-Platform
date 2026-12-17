@@ -63,7 +63,7 @@ def test_the_status_payload_of_a_configured_tool_has_no_secret():
     spec = ToolSpec(tool="falcon", label="CrowdStrike Falcon",
                     directions=("enrichment",),
                     secret_fields={"client_secret": "the secret"})
-    payload = status_of(spec, row, "falcon")
+    payload = status_of(spec, row, "falcon", tenant_id=None)
     blob = json.dumps(payload, default=str)
     assert SECRET not in blob
     assert "gAAAAAB" not in blob, "the ciphertext itself reached the payload"

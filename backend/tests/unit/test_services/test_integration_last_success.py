@@ -18,6 +18,7 @@ configured-and-stopped.
 """
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta, timezone
 
 from app.services import absence
@@ -279,7 +280,7 @@ def test_a_deployment_managed_tool_never_claims_a_credential_is_stored():
     So this asserts the claim, not the label.
     """
     spec = st.catalogue()["opensearch"]
-    out = st.status_of(spec, None, "opensearch")
+    out = st.status_of(spec, None, "opensearch", tenant_id=None)
     assert out["overall"] == st.CONFIGURED_UNVERIFIED
     assert out["configured"] is True, "it is configured, from the deployment"
     for direction in out["directions"].values():
@@ -294,7 +295,7 @@ def test_a_deployment_managed_tool_never_claims_a_credential_is_stored():
 
 def test_a_deployment_managed_tool_does_not_claim_a_secret_is_set():
     spec = st.catalogue()["opensearch"]
-    out = st.status_of(spec, None, "opensearch")
+    out = st.status_of(spec, None, "opensearch", tenant_id=None)
     assert out.get("secret_set") in (None, False)
     assert out.get("managed") == "deployment"
 
@@ -302,7 +303,7 @@ def test_a_deployment_managed_tool_does_not_claim_a_secret_is_set():
 def test_a_credential_managed_tool_still_uses_credential_rules():
     """The control: falcon with no row is genuinely not configured."""
     spec = st.catalogue()["falcon"]
-    out = st.status_of(spec, None, "falcon")
+    out = st.status_of(spec, None, "falcon", tenant_id=None)
     assert out["overall"] == st.NOT_CONFIGURED
 
 
@@ -335,8 +336,8 @@ def test_a_stray_row_does_not_change_a_deployment_managed_verdict():
         updated_at = None
         health = {}
 
-    with_row = st.status_of(spec, _StrayRow(), "opensearch")
-    without = st.status_of(spec, None, "opensearch")
+    with_row = st.status_of(spec, _StrayRow(), "opensearch", tenant_id=None)
+    without = st.status_of(spec, None, "opensearch", tenant_id=None)
     assert with_row["overall"] == without["overall"], (
         "a row nobody reads changed the verdict"
     )
@@ -358,7 +359,7 @@ def test_a_stray_row_is_surfaced_not_silently_ignored():
         updated_at = None
         health = {}
 
-    out = st.status_of(spec, _StrayRow(), "opensearch")
+    out = st.status_of(spec, _StrayRow(), "opensearch", tenant_id=None)
     stray = out.get("stray_credential_row")
     assert stray, "the unread row is invisible, so nobody will delete it"
     assert "timotei.moscaliuc" in str(stray.get("configured_by"))
@@ -562,7 +563,7 @@ def test_a_credential_managed_verified_ok_carries_the_ping_warrant():
             }
         }
 
-    out = st.status_of(spec, _Row(), "falcon")
+    out = st.status_of(spec, _Row(), "falcon", tenant_id=None)
     direction = out["directions"]["enrichment"]
     assert direction["state"] == st.VERIFIED_OK
     warrant = direction.get("warrant")
@@ -597,7 +598,7 @@ def test_a_failing_direction_gets_no_warrant():
             }
         }
 
-    out = st.status_of(spec, _Row(), "falcon")
+    out = st.status_of(spec, _Row(), "falcon", tenant_id=None)
     assert out["directions"]["enrichment"].get("warrant") is None
 
 
@@ -929,3 +930,106 @@ def test_on_demand_is_in_the_derived_direction_vocabulary():
     assert iss.ON_DEMAND in iss.DIRECTIONS
     source = (Path(iss.__file__).read_text())
     assert "if d in (ENRICHMENT, INGEST)" not in source
+
+
+# --- deployment-managed is not deployment-wide --------------------------
+#
+# `managed: "deployment"` was read as "configured for everyone", and
+# OpenSearch is configured per tenant — one `OPENSEARCH_TENANT_<ID>_*` group
+# each. Measured 2026-12-17: 6 tenants, 1 (c00) queryable, and all 6 read as
+# configured. A fact true of every row can neither rank nor warn, and this one
+# pointed the opposite way to the alert path, which refuses by name.
+
+
+def _opensearch_spec_where(**configured: bool):
+    """The real spec with its resolver replaced by a known answer.
+
+    The resolver itself reads the deployment environment, which a unit test
+    must not depend on; what is under test is whether `status_of` consults it
+    at all and which way it reports the answer.
+    """
+    spec = st.catalogue()["opensearch"]
+    return dataclasses.replace(
+        spec, tenant_configured=lambda tenant_id: configured.get(tenant_id, False)
+    )
+
+
+def test_a_tenant_with_no_deployment_entry_is_not_configured():
+    """The dangerous direction: the page must not promise a log store that
+    `collect_for_alert` then refuses.
+
+    `c1004` has no `OPENSEARCH_TENANT_C1004_*` group, so nothing can query it
+    for that client — and the alert path already says so in those words.
+    """
+    spec = _opensearch_spec_where(c00=True)
+    out = st.status_of(spec, None, "opensearch", tenant_id="c1004")
+
+    assert out["overall"] == st.NOT_CONFIGURED
+    assert out["configured"] is False
+    reason = " ".join(
+        (d.get("reason") or "") for d in out["directions"].values()
+    ).lower()
+    assert "c1004" in reason, "the reason must name the tenant it is about"
+    assert "per tenant" in reason
+    # Every direction the tool has, not just the first.
+    assert set(out["directions"]) == set(spec.directions)
+
+
+def test_a_tenant_that_does_have_one_still_reads_configured():
+    """Its complement, and the control that makes the test above mean
+    something: a refusal that refuses everything is not a discriminator.
+
+    `c00` is the one tenant whose group exists, and it must keep the
+    deployment-managed answer it had before.
+    """
+    spec = _opensearch_spec_where(c00=True)
+    out = st.status_of(spec, None, "opensearch", tenant_id="c00")
+
+    assert out["overall"] == st.CONFIGURED_UNVERIFIED
+    assert out["configured"] is True
+    reason = " ".join(
+        (d.get("reason") or "") for d in out["directions"].values()
+    ).lower()
+    assert "no deployment configuration" not in reason
+
+
+def test_the_deployment_wide_question_can_still_be_asked_on_purpose():
+    """`tenant_id=None` is not "forgot to pass it" — the signature requires
+    it — so it keeps the old deployment-wide answer for a caller that wants
+    it."""
+    spec = _opensearch_spec_where()  # nobody is configured
+    out = st.status_of(spec, None, "opensearch", tenant_id=None)
+
+    assert out["overall"] == st.CONFIGURED_UNVERIFIED
+    assert out["configured"] is True
+
+
+def test_a_resolver_that_raises_is_not_evidence_of_absence():
+    """A check that could not run must not be reported as a fact about the
+    tenant. Reading a raised exception as "not configured" would be the
+    absence-as-value defect this codebase keeps finding."""
+
+    def explode(_tenant_id):
+        raise RuntimeError("environment unreadable")
+
+    spec = dataclasses.replace(
+        st.catalogue()["opensearch"], tenant_configured=explode
+    )
+    out = st.status_of(spec, None, "opensearch", tenant_id="c1004")
+
+    assert out["overall"] != st.NOT_CONFIGURED
+    assert out["configured"] is True
+
+
+def test_a_tool_making_no_per_tenant_claim_is_unchanged_by_a_tenant_id():
+    """`tenant_configured=None` means the tool's configuration genuinely is
+    one global value, and naming a tenant must not invent a per-tenant
+    verdict for it."""
+    spec = dataclasses.replace(
+        st.catalogue()["opensearch"], tenant_configured=None
+    )
+    with_tenant = st.status_of(spec, None, "opensearch", tenant_id="c1004")
+    without = st.status_of(spec, None, "opensearch", tenant_id=None)
+
+    assert with_tenant["overall"] == without["overall"]
+    assert with_tenant["configured"] == without["configured"]

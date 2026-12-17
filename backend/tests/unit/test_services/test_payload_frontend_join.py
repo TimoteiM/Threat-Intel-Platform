@@ -33,7 +33,7 @@ FRONTEND = (
 def _tool_payload() -> dict:
     """One real tool entry, built by the same function the route uses."""
     spec = st.catalogue()["falcon"]
-    return st.status_of(spec, None, "falcon")
+    return st.status_of(spec, None, "falcon", tenant_id=None)
 
 
 class _Row:
@@ -66,15 +66,15 @@ def _all_branch_keys() -> set[str]:
     keys: set[str] = set()
     deployment_spec = st.catalogue()["opensearch"]
     for payload in (
-        st.status_of(spec, None, "falcon"),       # implemented, unconfigured
-        st.status_of(None, None, "sentinelone"),  # no connector
-        st.status_of(spec, _Row(), "falcon"),     # configured
+        st.status_of(spec, None, "falcon", tenant_id=None),       # implemented, unconfigured
+        st.status_of(None, None, "sentinelone", tenant_id=None),  # no connector
+        st.status_of(spec, _Row(), "falcon", tenant_id=None),     # configured
         # Deployment-managed, with and without a stray credential row. This
         # branch was missing and the test flagged `stray_credential_row` as
         # drift — correctly, since an unenumerated branch is a branch whose
         # agreement with the component nobody has checked.
-        st.status_of(deployment_spec, None, "opensearch"),
-        st.status_of(deployment_spec, _Row(), "opensearch"),
+        st.status_of(deployment_spec, None, "opensearch", tenant_id=None),
+        st.status_of(deployment_spec, _Row(), "opensearch", tenant_id=None),
     ):
         keys |= set(payload)
     # Keys the VIEW attaches rather than `status_of`. `continuity` is added by
@@ -162,8 +162,8 @@ def test_every_payload_branch_carries_the_key():
     different trigger.
     """
     spec = st.catalogue()["falcon"]
-    unconfigured = st.status_of(spec, None, "falcon")
-    unimplemented = st.status_of(None, None, "sentinelone")
+    unconfigured = st.status_of(spec, None, "falcon", tenant_id=None)
+    unimplemented = st.status_of(None, None, "sentinelone", tenant_id=None)
     assert unconfigured["category"] == "edr"
     assert "category" in unimplemented, (
         "a tool with no connector still needs a grouping key or it vanishes "

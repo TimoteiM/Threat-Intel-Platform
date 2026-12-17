@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import InvestigationInput from "@/components/investigation/InvestigationInput";
 import {
   createAlertInvestigation,
+  createAlertInvestigationForTenant,
   createInvestigation,
   deleteInvestigation,
   uploadFileInvestigation,
@@ -543,6 +544,9 @@ interface SubmitArgs {
   useResidentialProxy?: boolean;
   /** Opens a password-protected archive so its contents can be read. */
   archivePassword?: string;
+  /** Which client an alert body belongs to. Travels in the URL path, never in
+   *  the body — the server ignores a `tenant_id` the alert text carries. */
+  tenantId?: string;
 }
 
 function getTypeLabel(observableType?: string): string {
@@ -813,11 +817,19 @@ export default function HomePage() {
 
       if (args.observableType === "alert_body") {
         // Alert bodies fan out into one investigation per extracted indicator.
-        const run = await createAlertInvestigation({
+        const body = {
           alert_body: args.domain,
           context: args.context,
           requested_collectors: args.requestedCollectors,
-        });
+        };
+        // Two routes, because the tenant is part of the address rather than
+        // the payload: the server takes it from the path and ignores any
+        // `tenant_id` in the body, since the alert text is attacker-influenced
+        // and must not choose its own client. Unnamed clients keep the
+        // untenanted route they have always used.
+        const run = args.tenantId
+          ? await createAlertInvestigationForTenant(args.tenantId, body)
+          : await createAlertInvestigation(body);
         router.push(`/alert-investigations/${run.run_id}`);
         return;
       }
@@ -872,10 +884,12 @@ export default function HomePage() {
       fileToUpload?: File,
       proxyCountry?: string,
       useResidentialProxy?: boolean,
+      tenantId?: string,
     ) => {
       const args: SubmitArgs = {
         domain, context, clientDomain, investigatedUrl, clientUrl,
         requestedCollectors, observableType, fileToUpload, proxyCountry, useResidentialProxy,
+        tenantId,
       };
 
       // Duplicate check for all observable types (an alert body is free text —

@@ -112,6 +112,26 @@ INTEGRATION_SPEC: dict[str, object] = {
         ),
     },
     "secret_fields": {},
+    # Deployment-managed does NOT mean deployment-wide. The configuration
+    # lives in the environment, but it lives there **per tenant** — one
+    # `OPENSEARCH_TENANT_<ID>_*` group each — and `managed: "deployment"`
+    # alone told the status page nothing about which tenants have one. It
+    # answered `configured_unverified` for every tenant on the platform:
+    # measured 2026-12-17, 6 tenants, of which **1 (c00) can actually be
+    # queried** and 5 cannot, and all 6 read as configured.
+    #
+    # That is a fact true of every row, so it could neither rank nor warn,
+    # and it pointed the opposite way to the alert path, which refuses by
+    # name: "No OpenSearch integration is configured for tenant 'c1004'."
+    #
+    # Declared here as a callable rather than read by the status service,
+    # because this module owns `integration_for` and the status service must
+    # not grow a second answer to "is the log store usable for this client".
+    # `status_of` requires a tenant id, so a caller cannot reach the
+    # tenant-blind answer by forgetting an argument.
+    "tenant_configured": lambda tenant_id: bool(
+        getattr(integration_for(tenant_id), "configured", False)
+    ),
 }
 
 

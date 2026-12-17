@@ -409,6 +409,56 @@ export function createAlertInvestigation(data: {
   });
 }
 
+/** A client the signed-in caller may file an alert against, with what will
+ *  actually run for it. `siem_query` is the one that changes what the
+ *  investigation is: without it there is no estate context and no query
+ *  agent, only the alert body plus the enrichment every client shares. */
+export interface SubmissionTenant extends TenantOption {
+  siem_query?: boolean;
+  siem_state?: string;
+  tools?: string[];
+}
+
+/** The clients this caller may submit for. Scoped server-side to the same set
+ *  the runs filter offers, so this cannot reveal a client the filter hides. */
+export function listSubmissionTenants() {
+  return request<{
+    tenants: SubmissionTenant[];
+    tools_available: boolean;
+    tools_unavailable_reason?: string;
+  }>("/alert-investigations/tenants");
+}
+
+/** File an alert body against one client. The tenant travels in the path
+ *  because that is the channel the server trusts — a `tenant_id` in the body
+ *  is ignored, since the alert text is attacker-influenced and must not pick
+ *  its own client. */
+export function createAlertInvestigationForTenant(
+  tenantId: string,
+  data: {
+    alert_body: string;
+    title?: string;
+    context?: string;
+    requested_collectors?: string[];
+    max_indicators?: number;
+    run_ip_lookup?: boolean;
+    run_ai?: boolean;
+  },
+) {
+  return request<{
+    run_id: string;
+    status: string;
+    title: string;
+    indicators: AlertExtractedIndicator[];
+    indicator_count: number;
+    investigable_count: number;
+    message: string;
+  }>(
+    `/alert-investigations/tenants/${encodeURIComponent(tenantId)}?wait=false`,
+    { method: "POST", body: JSON.stringify(data) },
+  );
+}
+
 export function listAlertInvestigations(params?: {
   limit?: number;
   offset?: number;

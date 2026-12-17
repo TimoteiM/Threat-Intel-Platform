@@ -203,7 +203,7 @@ def test_there_are_six_states_and_enabled_is_not_one_of_them():
 
 
 def test_a_tool_no_connector_implements_is_not_implemented():
-    out = st.status_of(None, None, "sentinel_one")
+    out = st.status_of(None, None, "sentinel_one", tenant_id=None)
     assert out["overall"] == st.NOT_IMPLEMENTED
     # And it says why, as an absence rather than an error.
     assert out["note"]["absent"] is True
@@ -212,7 +212,7 @@ def test_a_tool_no_connector_implements_is_not_implemented():
 
 def test_a_tool_with_no_row_is_not_configured():
     spec = st.catalogue()["falcon"]
-    out = st.status_of(spec, None, "falcon")
+    out = st.status_of(spec, None, "falcon", tenant_id=None)
     assert out["overall"] == st.NOT_CONFIGURED
     assert out["configured"] is False
     assert out["directions"]["enrichment"]["state"] == st.NOT_CONFIGURED
@@ -225,7 +225,7 @@ def test_a_stored_credential_never_verified_is_its_own_state():
     row = SimpleNamespace(tool="falcon", health={}, secret_ciphertext="x",
                           secret_set_at=None, config={}, configured_by="a",
                           updated_at=None)
-    out = st.status_of(spec, row, "falcon")
+    out = st.status_of(spec, row, "falcon", tenant_id=None)
     assert out["overall"] == st.CONFIGURED_UNVERIFIED
     # The state, not the prose: asserting on wording makes the test brittle
     # against the message it is meant to accompany.
@@ -242,7 +242,7 @@ def test_a_verified_failing_tool_keeps_its_reason_and_timestamp():
                                "checked_at": "2026-10-14T10:00:00+00:00",
                                "reason": "HTTP 401", "failure_kind": "credential"}},
     )
-    out = st.status_of(spec, row, "falcon")
+    out = st.status_of(spec, row, "falcon", tenant_id=None)
     assert out["overall"] == st.VERIFIED_FAILING
     assert out["directions"]["enrichment"]["reason"] == "HTTP 401"
     assert out["directions"]["enrichment"]["failure_kind"] == "credential"
@@ -257,7 +257,7 @@ def test_an_unrecognised_stored_state_is_not_read_as_working():
         configured_by="a", updated_at=None,
         health={"enrichment": {"state": "fine", "checked_at": "2026-10-14T10:00:00+00:00"}},
     )
-    out = st.status_of(spec, row, "falcon")
+    out = st.status_of(spec, row, "falcon", tenant_id=None)
     assert out["overall"] == st.VERIFIED_FAILING
     assert out["directions"]["enrichment"]["failure_kind"] == "unrecognised"
 
@@ -289,7 +289,7 @@ def test_a_tool_healthy_one_way_and_dead_the_other_does_not_read_green(monkeypat
                        "reason": "no detections delivered in 14 days"},
         },
     )
-    out = st.status_of(spec, row, "both_ways")
+    out = st.status_of(spec, row, "both_ways", tenant_id=None)
     assert out["overall"] == st.VERIFIED_FAILING, (
         "a tool answering queries while delivering nothing read as healthy"
     )
@@ -304,7 +304,7 @@ def test_a_tool_reports_no_status_for_a_direction_it_does_not_have():
     row = SimpleNamespace(tool="falcon", health={}, secret_ciphertext="x",
                           secret_set_at=None, config={}, configured_by="a",
                           updated_at=None)
-    out = st.status_of(spec, row, "falcon")
+    out = st.status_of(spec, row, "falcon", tenant_id=None)
     assert set(out["directions"]) == {"enrichment"}
     assert "ingest" not in out["directions"]
 
@@ -318,7 +318,7 @@ def test_both_directions_green_is_the_only_green():
         health={"enrichment": {"state": "verified_ok",
                                "checked_at": "2026-10-14T10:00:00+00:00"}},
     )
-    assert st.status_of(spec, row, "falcon")["overall"] == st.VERIFIED_OK
+    assert st.status_of(spec, row, "falcon", tenant_id=None)["overall"] == st.VERIFIED_OK
 
 
 def test_configured_unverified_counts_as_not_working():
