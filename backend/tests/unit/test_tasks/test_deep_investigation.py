@@ -8,6 +8,7 @@ rather than returning a clean empty record.
 from __future__ import annotations
 
 import os
+import uuid
 
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
 
@@ -156,3 +157,213 @@ def test_a_clean_run_does_not_mention_failures():
 
     assert "1 query asked" in summary
     assert "could not be read" not in summary
+
+
+# --- handing the gathered log events to the analyst model --------------------
+#
+# The defect these cover: gathering answered its queries and the report still
+# read "Alert body only — no log events were sent". Measured on run 10d03dc7 —
+# 500 events collected, 10 selected, a 3,223-token digest built against a
+# 6,000-token budget, and `sent_refs: []`. The ranking was never the
+# bottleneck; `alert_log_ai_autosend` downstream of it was.
+
+
+def test_the_ranking_is_read_rather_than_rerun():
+    """`only_pinned=not autosend` sends pinned refs with autosend off, so the
+    refs a completed ranking already chose are the on-demand door. They are in
+    `result_json`; the events themselves are not, which is exactly what pinning
+    needs."""
+    from app.services import alert_reanalysis
+
+    refs, why_not = alert_reanalysis.ranked_refs({
+        "ai_report": {"log_selection": {
+            "events_found": 500,
+            "selected_refs": ["wazuh:a", "wazuh:b"],
+            "sent_refs": [],
+        }}
+    })
+
+    assert why_not is None
+    assert refs == ["wazuh:a", "wazuh:b"]
+
+
+@pytest.mark.parametrize("selection,expected", [
+    (None, "no log ranking has run"),
+    ({"events_found": 0, "selected_refs": []}, "returned no events"),
+    ({"events_found": 500, "selected_refs": []}, "selected none of them"),
+    ({"events_found": 500, "selected_refs": ["i:1"], "sent_refs": ["i:1"]},
+     "already been sent"),
+])
+def test_each_nothing_says_which_nothing_it_is(selection, expected):
+    """"No events" and "no ranking has run" lead an analyst to different next
+    steps, and "already sent" is the one that must not spend another model
+    call. An absence reported as a bare empty list makes all four the same."""
+    from app.services import alert_reanalysis
+
+    stored = {"ai_report": {"log_selection": selection}} if selection is not None else {}
+    refs, why_not = alert_reanalysis.ranked_refs(stored)
+
+    assert refs == []
+    assert why_not is not None
+    assert expected in why_not.lower()
+
+
+def test_a_run_still_being_analysed_is_not_queued_again(monkeypatch):
+    """A ranking is not final while the analysis that produces it is in
+    flight, and queueing the run here would race it. The refusal has to name
+    the reason: silence reads as "there were no events"."""
+    import app.tasks.deep_investigation_task as t
+
+    class _Run:
+        status = "running"
+        result_json = {"ai_report": {"log_selection": {
+            "events_found": 500, "selected_refs": ["i:1"]}}}
+
+    monkeypatch.setattr(t, "Session", _session_yielding(_Run()))
+    delayed = _capture_delay(monkeypatch)
+
+    outcome = t._send_the_log_events(uuid.uuid4())
+
+    assert outcome["requested"] is False
+    assert "still running" in outcome["reason"]
+    assert delayed == [], "no analysis should have been queued"
+
+
+def test_a_completed_run_pins_its_ranked_events_and_asks_again(monkeypatch):
+    """The whole point: the events reach the model, for this one alert, at a
+    cost the analyst chose — without touching the global autosend flag."""
+    import app.tasks.deep_investigation_task as t
+
+    class _Run:
+        status = "completed"
+        completed_at = "set"
+        result_json = {
+            "ai_report": {"report_markdown": "thin", "log_selection": {
+                "events_found": 500,
+                "selected_refs": ["wazuh:a", "wazuh:b"],
+                "sent_refs": [],
+            }},
+            "deep_investigation": {"status": "completed", "queries": [{"x": 1}]},
+        }
+
+    run = _Run()
+    monkeypatch.setattr(t, "Session", _session_yielding(run))
+    delayed = _capture_delay(monkeypatch)
+
+    outcome = t._send_the_log_events(uuid.uuid4())
+
+    assert outcome["requested"] is True
+    assert outcome["pinned"] == 2
+    assert run.result_json["reanalysis"]["pinned_refs"] == ["wazuh:a", "wazuh:b"]
+    # It says which mechanism asked: no person is signed in to a Celery task,
+    # and the kept verdict records who superseded it.
+    assert run.result_json["reanalysis"]["requested_by"] == "gathering stage"
+    assert run.status == "queued"
+    assert run.completed_at is None
+    assert len(delayed) == 1
+    # Staged from a payload that already holds the gathering, so the
+    # re-analysis carries it instead of erasing it.
+    assert run.result_json["deep_investigation"]["queries"] == [{"x": 1}]
+    # And the superseded verdict is kept, which is the promise re-analysis makes.
+    assert run.result_json["previous_analyses"][-1]["report_markdown"] == "thin"
+
+
+def test_a_failed_handoff_does_not_fail_the_gathering(monkeypatch):
+    """The queries were asked and answered. Reporting the whole stage as
+    failed because the hand-off could not be staged would discard real work
+    and point the reader at the wrong thing."""
+    import app.tasks.deep_investigation_task as t
+
+    def _explode(*_a, **_k):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(t, "Session", _explode)
+
+    outcome = t._send_the_log_events(uuid.uuid4())
+
+    assert outcome["requested"] is False
+    assert "database gone" in outcome["reason"]
+
+
+def test_the_gathering_survives_the_payload_rewrite():
+    """A re-analysis replaces `result_json` wholesale. The gathering is
+    written by a different task on a different clock, so nothing in the
+    analysis rebuilds it — absent from the carried list it is simply deleted,
+    with no error. That is how pressing Gather during an analysis lost the
+    whole record."""
+    from app.tasks.alert_body_task import CARRIED_THROUGH_REANALYSIS
+
+    assert "deep_investigation" in CARRIED_THROUGH_REANALYSIS
+    # The control: the list is read, not merely present. These were already
+    # carried and must stay so.
+    assert "previous_analyses" in CARRIED_THROUGH_REANALYSIS
+    assert "alert_fields" in CARRIED_THROUGH_REANALYSIS
+
+
+def _session_yielding(run):
+    """A stand-in for `Session(engine)` as a context manager, holding one run."""
+    class _Session:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def get(self, _model, _id):
+            return run
+
+        def commit(self):
+            pass
+
+    return _Session
+
+
+def _capture_delay(monkeypatch):
+    """Record what was handed to Celery instead of sending it."""
+    import app.tasks.alert_body_task as abt
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        abt.run_alert_body_investigation_task, "delay",
+        lambda run_id: sent.append(run_id),
+    )
+    return sent
+
+
+def test_the_post_answers_in_the_same_shape_as_the_get():
+    """The panel polls while `started && !finished`, the obvious reading of the
+    GET contract. The POST hand-built its own reply carrying neither key, so
+    the panel stopped before its first poll and rendered "not run for this
+    alert" directly above the queries it was denying. Both now go through one
+    shaper, and this is what says they still do."""
+    from app.api import alert_investigations as api
+
+    run_id = uuid.uuid4()
+    view = api._deep_investigation_view(run_id, {
+        "status": "running", "step": "playbook query: host_logons",
+        "queries": [{"template": "host_logons", "status": "collected"}],
+    })
+
+    assert view["started"] is True
+    assert view["finished"] is False
+    assert view["run_id"] == str(run_id)
+    # The predicate the panel actually evaluates.
+    assert view["started"] and not view["finished"], "the panel would not poll"
+
+    # Never triggered: both keys present and false-ish, rather than absent.
+    never = api._deep_investigation_view(run_id, {})
+    assert never["started"] is False
+    assert never["finished"] is False
+    assert never["queries"] == []
+
+    # Finished stops the polling.
+    done = api._deep_investigation_view(run_id, {"status": "completed"})
+    assert done["started"] is True
+    assert done["finished"] is True
+
+    # Every key the panel reads is present in all three, so no state is
+    # distinguished by a missing key.
+    assert set(view) == set(never) == set(done)

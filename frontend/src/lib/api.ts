@@ -496,6 +496,16 @@ export interface DeepInvestigation {
   event_class?: string | null;
   notes: string[];
   skipped: Array<Record<string, string>>;
+  /** What the stage did with the log events once it had them: whether it
+   *  pinned the ranking and sent the alert back for analysis with the events
+   *  in context, or — `requested: false` — which of the several different
+   *  nothings stopped it. Null before the stage has got that far. */
+  reanalysis?: {
+    requested: boolean;
+    reason?: string;
+    request_id?: string;
+    pinned?: number;
+  } | null;
   requested_at?: string;
   completed_at?: string;
 }

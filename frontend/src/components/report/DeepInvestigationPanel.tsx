@@ -153,8 +153,15 @@ export default function DeepInvestigationPanel({ runId }: { runId: string }) {
       )}
 
       {/* Never run. Said in words rather than shown as an empty list, because
-          an empty list is the same shape as "asked and found nothing". */}
-      {state && !state.started && !error && (
+          an empty list is the same shape as "asked and found nothing".
+
+          `queries.length === 0` is not redundant with `!state.started`: the
+          POST used to answer in a different shape from the GET, carrying
+          neither `started` nor `finished`, and this prose rendered directly
+          above three queries it was denying the existence of. The shape is
+          fixed at the source, and these two can no longer disagree without
+          one of them being wrong — so neither is trusted alone. */}
+      {state && !state.started && queries.length === 0 && !error && (
         <p style={{ marginTop: 10, fontSize: 12, color: "var(--text-dim)", lineHeight: 1.6 }}>
           Not run for this alert. This asks the client&apos;s log store a short
           series of questions about the host and account the alert names — what
@@ -245,6 +252,41 @@ export default function DeepInvestigationPanel({ runId }: { runId: string }) {
               — {absence.reason}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* What happened to the log events afterwards. The gathering pins the
+          events the ranking chose and sends the alert back for analysis with
+          them in context — the report changes underneath the reader, and
+          without this they cannot tell what changed it. When it did not
+          happen, the reason says which nothing it was. */}
+      {state?.reanalysis && state.finished && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: "9px 12px",
+            border: "1px solid var(--border)",
+            borderLeft: `2px solid ${
+              state.reanalysis.requested ? "var(--accent)" : "var(--border)"
+            }`,
+            borderRadius: 6,
+            fontSize: 11.5,
+            color: "var(--text-dim)",
+            lineHeight: 1.6,
+          }}
+        >
+          <span
+            style={{
+              fontFamily: "var(--font-mono)",
+              fontSize: 10.5,
+              textTransform: "uppercase",
+              letterSpacing: 0.4,
+              color: state.reanalysis.requested ? "var(--accent)" : "var(--text-dim)",
+            }}
+          >
+            {state.reanalysis.requested ? "Report re-analysed" : "Report unchanged"}
+          </span>
+          <div style={{ marginTop: 4 }}>{state.reanalysis.reason}</div>
         </div>
       )}
 

@@ -32,6 +32,7 @@ from fastapi import APIRouter, Body, HTTPException, Path as FastAPIPath, Query, 
 from starlette.concurrency import run_in_threadpool
 
 from app.services import absence
+from app.services import alert_reanalysis
 from app.services import tenant_feed
 from app.services import tenant_scope
 from fastapi.encoders import jsonable_encoder
@@ -1751,6 +1752,47 @@ async def get_run_log_context(
     return await run_in_threadpool(_read)
 
 
+def _deep_investigation_view(
+    run_id: uuid.UUID, state: dict[str, Any]
+) -> dict[str, Any]:
+    """The gathering's state as the panel reads it.
+
+    One function for the POST and the GET. They returned different shapes, and
+    the POST's omission of `started`/`finished` is what kept the panel from
+    polling at all.
+
+    `started` is explicit rather than left for the caller to infer from a
+    missing key — "never run for this alert" and "running, nothing finished
+    yet" are different states and both carry an empty query list.
+    """
+    from app.tasks.deep_investigation_task import COMPLETED, FAILED
+
+    status = state.get("status")
+    record = state.get("record") or {}
+    return {
+        "run_id": str(run_id),
+        "started": bool(state),
+        "status": status,
+        "finished": status in (COMPLETED, FAILED),
+        "step": state.get("step"),
+        "summary": state.get("summary"),
+        "error": state.get("error"),
+        "queries": state.get("queries") or [],
+        "absences": state.get("absences") or [],
+        "selectors": record.get("selectors") or {},
+        "event_class": record.get("event_class"),
+        "notes": record.get("notes") or [],
+        "skipped": record.get("skipped") or [],
+        # What the stage did with the events afterwards: whether it pinned the
+        # ranking and sent the alert back for analysis with the logs in
+        # context, or why it did not. Without it a reader sees the report
+        # change and cannot tell what changed it.
+        "reanalysis": state.get("reanalysis") or None,
+        "requested_at": state.get("requested_at"),
+        "completed_at": state.get("completed_at"),
+    }
+
+
 @router.post("/{run_id}/deep-investigation")
 async def start_deep_investigation(
     run_id: uuid.UUID,
@@ -1778,7 +1820,7 @@ async def start_deep_investigation(
 
     state = state_of(run)
     if state.get("status") in (QUEUED, RUNNING):
-        return {"run_id": str(run_id), "already_running": True, **state}
+        return {"already_running": True, **_deep_investigation_view(run_id, state)}
 
     result = dict(run.result_json or {})
     result[FIELD] = {
@@ -1791,12 +1833,14 @@ async def start_deep_investigation(
     await db.commit()
 
     run_deep_investigation_task.delay(str(run_id))
+    # The same shape the GET returns, via the same function. Hand-building a
+    # reply here is what broke the panel: it carried neither `started` nor
+    # `finished`, so a caller that polls while `started && !finished` — the
+    # obvious reading of the GET contract — stopped before its first poll and
+    # showed "not run for this alert" over a gathering that was running.
     return {
-        "run_id": str(run_id),
         "already_running": False,
-        "status": QUEUED,
-        "step": "queued",
-        "queries": [],
+        **_deep_investigation_view(run_id, state_of(run)),
     }
 
 
@@ -1816,32 +1860,14 @@ async def get_deep_investigation(
     missing key — "never run for this alert" and "running, nothing finished
     yet" are different states and both return an empty query list.
     """
-    from app.tasks.deep_investigation_task import COMPLETED, FAILED, state_of
+    from app.tasks.deep_investigation_task import state_of
 
     run = await db.get(AlertBodyInvestigationRun, run_id)
     if run is None:
         raise HTTPException(404, "Alert investigation not found")
     tenant_scope.assert_can_read(_scope(request), run.tenant_id)
 
-    state = state_of(run)
-    status = state.get("status")
-    return {
-        "run_id": str(run_id),
-        "started": bool(state),
-        "status": status,
-        "finished": status in (COMPLETED, FAILED),
-        "step": state.get("step"),
-        "summary": state.get("summary"),
-        "error": state.get("error"),
-        "queries": state.get("queries") or [],
-        "absences": state.get("absences") or [],
-        "selectors": (state.get("record") or {}).get("selectors") or {},
-        "event_class": (state.get("record") or {}).get("event_class"),
-        "notes": (state.get("record") or {}).get("notes") or [],
-        "skipped": (state.get("record") or {}).get("skipped") or [],
-        "requested_at": state.get("requested_at"),
-        "completed_at": state.get("completed_at"),
-    }
+    return _deep_investigation_view(run_id, state_of(run))
 
 
 @router.get("/{run_id}/analysis-status")
@@ -2039,40 +2065,18 @@ async def reanalyse_with_log_context(
 
     from app.tasks.alert_body_task import run_alert_body_investigation_task
 
-    # Preserved before the re-run overwrites it.
-    existing = dict(run.result_json or {})
-    history = list(existing.get("previous_analyses") or [])
-    # `ai_report` is the key the pipeline writes. Reading `assistant_report`
-    # here preserved a null for every re-analysis, so "the previous verdict is
-    # kept" was true of the row and false of its contents — and an analyst
-    # asking "did this change?" had nothing to compare against.
-    superseded = existing.get("ai_report") or existing.get("assistant_report") or {}
-    history.append({
-        "superseded_at": datetime.now(timezone.utc).isoformat(),
-        "by": str(identity.get("username") or "unknown"),
-        "reason": "reanalysis with log context",
-        "verdict": existing.get("overall_verdict") or (existing.get("summary") or {}).get("overall_verdict"),
-        "risk_score": (existing.get("summary") or {}).get("highest_risk_score"),
-        "report_markdown": superseded.get("report_markdown"),
-        "log_selection": superseded.get("log_selection"),
-    })
-    existing["previous_analyses"] = history[-5:]
-    request_id = uuid.uuid4().hex
-    existing["reanalysis"] = {
-        # Identifies this request exactly, so a caller polling for its result
-        # can tell it apart from the answer that was already there. Comparing
-        # completion timestamps left a hole whenever there was no completion.
-        "request_id": request_id,
-        "requested_by": str(identity.get("username") or "unknown"),
-        "requested_at": datetime.now(timezone.utc).isoformat(),
-        "pinned_refs": pinned,
-        # The analyst's own view: the document fields they added as columns and
-        # the filters they narrowed with. Carried so the model is shown what
-        # they were actually reading, instead of the thirteen-key projection
-        # they had already looked past.
-        "extra_fields": extra_fields,
-        "log_filters": log_filters,
-    }
+    # Preserved before the re-run overwrites it. The arithmetic — keeping the
+    # superseded verdict, recording the request — lives in the service because
+    # the gathering task stages a re-analysis the same way, and a second copy
+    # here is the one that would go stale.
+    existing, request_id = alert_reanalysis.stage(
+        run.result_json,
+        pinned_refs=pinned,
+        requested_by=str(identity.get("username") or "unknown"),
+        reason="reanalysis with log context",
+        extra_fields=extra_fields,
+        log_filters=log_filters,
+    )
     previous_completed_at = run.completed_at.isoformat() if run.completed_at else None
 
     run.result_json = existing

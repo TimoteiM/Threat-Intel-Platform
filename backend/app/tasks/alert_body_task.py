@@ -16,6 +16,43 @@ from app.tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 
+#: Keys written at ingest or by another task that the analysis must carry
+#: forward. The pipeline builds a fresh payload and `_update_run` replaces
+#: `result_json` wholesale, so anything absent from this tuple is deleted by
+#: every analysis and every re-analysis. It is a hand-maintained registry:
+#: adding a key elsewhere in the payload and not here loses it silently, with
+#: no error anywhere. Named rather than inline so a test can read it.
+CARRIED_THROUGH_REANALYSIS: tuple[str, ...] = (
+    "alert_body_chars",
+    "analysed_body_chars",
+    "alert_body_truncated_for_analysis",
+    # These went the same way the size facts did: written at ingest and
+    # gone the moment the run finished. alert_fields is what a
+    # suppression is built from and what names the sending platform, so
+    # losing it left the Suppress button re-parsing the body and the
+    # source invisible on every completed run.
+    "alert_fields",
+    "entity",
+    "alert_source",
+    "alert_client",
+    "alert_kind",
+    "event_time",
+    "suppressed_by_exclusion",
+    # A re-analysis rewrites the payload wholesale, so anything the
+    # request itself recorded has to be carried or it is lost by the
+    # run it asked for. `previous_analyses` is the kept verdict the
+    # endpoint promised not to overwrite; losing it here would make
+    # that promise false in exactly the case it was made for.
+    "previous_analyses",
+    "reanalysis",
+    # The gathering stage runs in its own task, on its own clock. An
+    # analyst who presses Gather and then re-analyses — or who presses
+    # it while the first analysis is still running — had the whole
+    # record erased here, queries, absences and progress alike. It is
+    # written by a different task, so nothing in this one rebuilds it.
+    "deep_investigation",
+)
+
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 
 
@@ -119,30 +156,7 @@ def run_alert_body_investigation_task(
         # otherwise lost the moment the run finishes. These say how much of a
         # large log was actually scanned — exactly the facts a reader needs when
         # the body runs to megabytes, and exactly the ones that vanished.
-        for carried in (
-            "alert_body_chars",
-            "analysed_body_chars",
-            "alert_body_truncated_for_analysis",
-            # These went the same way the size facts did: written at ingest and
-            # gone the moment the run finished. alert_fields is what a
-            # suppression is built from and what names the sending platform, so
-            # losing it left the Suppress button re-parsing the body and the
-            # source invisible on every completed run.
-            "alert_fields",
-            "entity",
-            "alert_source",
-            "alert_client",
-            "alert_kind",
-            "event_time",
-            "suppressed_by_exclusion",
-            # A re-analysis rewrites the payload wholesale, so anything the
-            # request itself recorded has to be carried or it is lost by the
-            # run it asked for. `previous_analyses` is the kept verdict the
-            # endpoint promised not to overwrite; losing it here would make
-            # that promise false in exactly the case it was made for.
-            "previous_analyses",
-            "reanalysis",
-        ):
+        for carried in CARRIED_THROUGH_REANALYSIS:
             if carried in (run.result_json or {}):
                 payload[carried] = (run.result_json or {})[carried]
         # The stored summary, now that the analysis has run over it. Marking it
@@ -184,6 +198,14 @@ def run_alert_body_investigation_task(
             result_json={
                 "error": f"{type(exc).__name__}: {exc}",
                 "external_ref": (run.result_json or {}).get("external_ref"),
+                # A failed analysis is no reason to discard a gathering that
+                # succeeded: the queries it asked are often how someone works
+                # out why the analysis failed.
+                **{
+                    key: (run.result_json or {})[key]
+                    for key in ("deep_investigation", "previous_analyses")
+                    if key in (run.result_json or {})
+                },
             },
             completed_at=datetime.now(timezone.utc),
         )

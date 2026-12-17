@@ -194,12 +194,30 @@ def test_the_superseded_report_is_actually_kept():
     """The endpoint promised to keep the previous verdict and preserved a null:
     it read `assistant_report` while the pipeline writes `ai_report`. So an
     analyst asking "did my events change anything?" had nothing to compare."""
-    import inspect
+    from app.services import alert_reanalysis
 
-    source = inspect.getsource(api.reanalyse_with_log_context)
-    assert 'existing.get("ai_report")' in source
-    assert '"report_markdown": superseded.get("report_markdown")' in source
-    assert '"verdict"' in source
+    # The staged payload, not the endpoint's source text: the staging moved
+    # into the service once the gathering stage also called it, and a grep for
+    # `existing.get("ai_report")` then failed while the behaviour held.
+    staged, _ = alert_reanalysis.stage(
+        {
+            "ai_report": {
+                "report_markdown": "the old wording",
+                "log_selection": {"events_found": 500},
+            },
+            "overall_verdict": "suspicious",
+            "summary": {"highest_risk_score": 71},
+        },
+        pinned_refs=[], requested_by="tim", reason="reanalysis with log context",
+    )
+    kept = staged["previous_analyses"][-1]
+    # `ai_report` is the key the pipeline writes; reading `assistant_report`
+    # kept a null and made the promise true of the row, false of its contents.
+    assert kept["report_markdown"] == "the old wording"
+    assert kept["verdict"] == "suspicious"
+    assert kept["risk_score"] == 71
+    assert kept["log_selection"] == {"events_found": 500}
+    assert kept["by"] == "tim"
 
 
 def test_the_status_says_whether_the_answer_changed():
@@ -243,9 +261,26 @@ def test_each_reanalysis_is_identified_so_its_own_result_can_be_recognised():
     tokens, zero history, and an interpretation that had not moved."""
     import inspect
 
-    request = inspect.getsource(api.reanalyse_with_log_context)
-    assert '"request_id": request_id' in request
-    assert "uuid.uuid4().hex" in request
+    from app.services import alert_reanalysis
+
+    # Asserted on the staged payload, not on the text of the endpoint. This
+    # used to grep `reanalyse_with_log_context` for `uuid.uuid4().hex`; the
+    # staging moved into the service when the gathering stage became a second
+    # caller, and the grep failed while the behaviour was intact. A call is
+    # the thing to match, or a value — never a word in a source file.
+    first, first_id = alert_reanalysis.stage(
+        {"ai_report": {"report_markdown": "one"}},
+        pinned_refs=["i:1"], requested_by="analyst", reason="r",
+    )
+    second, second_id = alert_reanalysis.stage(
+        {"ai_report": {"report_markdown": "one"}},
+        pinned_refs=["i:1"], requested_by="analyst", reason="r",
+    )
+    assert first["reanalysis"]["request_id"] == first_id
+    assert second["reanalysis"]["request_id"] == second_id
+    # The point of the id: two requests for the same run, with identical
+    # arguments, are still told apart.
+    assert first_id != second_id
 
     status = inspect.getsource(api.get_analysis_status)
     assert '"request_id": requested.get("request_id")' in status
