@@ -8,6 +8,8 @@ entire document.
 
 import os
 
+import pytest
+
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
 
 from app.services import alert_payload_service as svc
@@ -102,3 +104,81 @@ def test_a_plain_string_is_already_an_alert_body():
     result = svc.normalize_alert_payload("User clicked https://evil.com")
     assert result["alert_body"] == "User clicked https://evil.com"
     assert result["title"] is None
+
+
+# ─── A backslash-n on a Windows path is a separator, not a line break ───
+#
+# The unescaping was unconditional, and these are the names it severed. Read
+# off the stored corpus on 2026-12-17: 4,546 of 29,374 bodies carry a severed
+# path, led by 3,950 readings of `ntdll.dll` as `tdll.dll`.
+SEVERED_NAMES = (
+    ("C:\\Program Files (x86)\\Nmap\\nmap.exe", "nmap.exe"),
+    ("C:\\Windows\\System32\\ntdll.dll", "ntdll.dll"),
+    ("C:\\Windows\\System32\\net.exe", "net.exe"),
+    ("C:\\Windows\\System32\\netsh.exe", "netsh.exe"),
+    ("C:\\Windows\\System32\\ntdsutil.exe", "ntdsutil.exe"),
+    ("C:\\Windows\\System32\\notepad.exe", "notepad.exe"),
+)
+
+
+@pytest.mark.parametrize("path,leaf", SEVERED_NAMES)
+def test_a_path_whose_leaf_starts_with_n_survives_the_message_cleaner(path, leaf):
+    """The dangerous direction: the whole path must still be one line.
+
+    `\\nmap.exe` is a separator and a filename. Replacing it with a newline ate
+    the backslash and left `map.exe` — a file that does not exist, on a line
+    with no key in front of it.
+    """
+    message = f"Process Create:\r\nImage: {path}\r\nUser: INT\\tradoi"
+    cleaned = svc._clean_message(message)
+
+    assert f"Image: {path}" in cleaned
+    assert path in cleaned
+    # The leaf must not be orphaned onto a line of its own.
+    assert leaf[1:] not in cleaned.split("\n")
+    # The real breaks are still breaks.
+    assert cleaned.startswith("Process Create:\n")
+    assert "\r" not in cleaned
+
+
+def test_a_message_with_no_real_break_still_has_its_escapes_unwrapped():
+    """The complement: the replacement must still fire where it is the only
+    thing that can make the text readable.
+
+    A single-line message whose breaks are the two characters `\\` and `n` has
+    no other reading — there is no break for a path separator to sit beside.
+    Without this the cleaner would be a no-op and the Sysmon parser would see
+    one 400-character line.
+    """
+    message = "Process Create:\\r\\nImage: C:\\Windows\\cmd.exe\\r\\nUser: INT\\tradoi"
+    cleaned = svc._clean_message(message)
+
+    assert cleaned.split("\n")[0] == "Process Create:"
+    assert "User: INT\\tradoi" in cleaned
+    assert "\\r\\n" not in cleaned
+
+
+def test_the_pasted_sysmon_alert_keeps_the_tool_it_names():
+    """The document this was found on: a Sysmon process-creation alert for an
+    Nmap run, posted as the sender's own Wazuh document.
+
+    `nmap.exe` is the whole point of the alert. Asserted end to end through
+    `normalize_alert_payload`, not through the cleaner alone, because the body
+    the pipeline stores is what an analyst and the model read.
+    """
+    document = {
+        **WAZUH_ALERT,
+        "data.win.system.message": (
+            "Process Create:\r\n"
+            "Image: C:\\Program Files (x86)\\Nmap\\nmap.exe\r\n"
+            "CommandLine: \"C:\\Program Files (x86)\\Nmap\\nmap.exe\" -sT -Pn -p 3389\r\n"
+            "ParentImage: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.EXE\r\n"
+            "User: INT\\tradoi"
+        ),
+    }
+    body = svc.normalize_alert_payload(document)["alert_body"]
+
+    assert "C:\\Program Files (x86)\\Nmap\\nmap.exe" in body
+    assert "map.exe" not in body.split("\n")
+    # Both places the path appears — the image and the command line.
+    assert body.count("Nmap\\nmap.exe") == 2

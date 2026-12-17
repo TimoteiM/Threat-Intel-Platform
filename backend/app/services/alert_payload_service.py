@@ -188,6 +188,29 @@ def _clean_message(message: str) -> str:
     Shippers hand us the message JSON-quoted (`"Process Create:\\r\\n…"`) often
     enough that unwrapping it is worth doing: the Sysmon parser reads real line
     breaks far better than the two characters `\\` and `n`.
+
+    **A real line break settles what a `\\n` is.** Unescaping was unconditional,
+    and on a Windows path the two characters `\\` and `n` are a separator
+    followed by a filename — so `C:\\Program Files\\Nmap\\nmap.exe` was stored as
+    `C:\\Program Files\\Nmap` and `map.exe` on the next line, with the backslash
+    eaten. Measured 2026-12-17 over the 29,374 stored bodies: **4,546 (15.5%)
+    carry a severed path**, and the tails name what an analyst most needs to
+    see — 3,950 readings of `ntdll.dll` as `tdll.dll`, 227 `ngen.exe` as
+    `gen.exe`, 127 `net.exe` as `et.exe`, 118 `nmap.exe` as `map.exe`, 47
+    `netsh.exe` as `etsh.exe`, and 5 `ntdsutil.exe` as `tdsutil.exe`.
+
+    The premise the unconditional replace rested on does not hold here. Of
+    1,000 sampled shipped messages, **0 arrive with escaped breaks only**: 958
+    carry real breaks, 32 are single-line with no break of either kind, and 10
+    carry both. Across 2,000 sampled, 53 carry both — and of the 72 `\\n` in
+    them, **72 are path separators and none is a line break**. So where the
+    text already has real breaks, every `\\n` beside them is data, and the
+    escape forms are applied only to text that has no break at all, where they
+    cannot be anything but a break.
+
+    Both samples are bounded reads of a far larger corpus, so they bound the
+    direction rather than settling the population; the stored-body count is the
+    whole table.
     """
     text = str(message or "").strip()
     if len(text) > 1 and text[0] == '"' and text[-1] == '"':
@@ -197,4 +220,6 @@ def _clean_message(message: str) -> str:
                 text = decoded
         except (ValueError, TypeError):
             text = text[1:-1]
-    return text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n")
+    if "\n" in text or "\r" in text:
+        return text.replace("\r\n", "\n")
+    return text.replace("\\r\\n", "\n").replace("\\n", "\n")
