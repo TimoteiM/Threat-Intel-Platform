@@ -27,6 +27,19 @@ import re
 _SEARCH_ALL_CALL = re.compile(r"\bsearch_all\s*\(")
 _COUNT_CALL = re.compile(r"\.count\s*\(")
 
+#: Reaching a module: importing it, or calling its entry point. **Not naming
+#: it.** Every arm of this test has now been caught matching a docstring or a
+#: comment that merely mentioned the thing it guards — `search_all` on
+#: 2026-12-17, then `prevalence_service` in a playbook comment minutes after
+#: that was fixed. A guard whose predicate is a word guards the prose.
+_USES_PREVALENCE = re.compile(
+    r"prevalence_service\s+import|import\s+prevalence_service|\bhost_prevalence\s*\("
+)
+_USES_GATHERING = re.compile(
+    r"context_gathering\s+import|import\s+context_gathering|"
+    r"from\s+app\.services\.context_gathering"
+)
+
 API_DIR = pathlib.Path(__file__).resolve().parents[3] / "app" / "api"
 BACKLOG_ITEM = "backlog 18"
 
@@ -154,21 +167,43 @@ def test_the_worker_is_still_the_only_route_to_the_log_search():
         f"Re-derive them, or give the new path its own direction."
     )
 
-    # **A read path with no caller has no rhythm**, which is the only reason
-    # `prevalence_service` is tolerated in the list above: it was built as a
-    # capability (backlog 55 step 2) and nothing invokes it, so it produces no
-    # rows and cannot be what the 6h interval is measuring. The moment
-    # something calls it that stops being true — so the condition is guarded
-    # here rather than left as a sentence in a docstring.
+    # **A read path with no live caller has no rhythm**, which is the only
+    # reason `prevalence_service` is tolerated in the list above. It is
+    # reached from exactly one place — `SiemSource.prevalence`, backlog 55
+    # step 4 — and that sits inside the gathering stage, which **no module in
+    # `app/` invokes**: the loop runs under tests and three scripts only. So
+    # the chain produces no rows and cannot be what the 6h interval measures.
+    #
+    # The condition is guarded in two links rather than asserted in prose,
+    # because either one breaking makes the warrant wrong.
     invoked_by = sorted(
         p for p, text in sources.items()
         if p != "services/prevalence_service.py"      # it defines the name
-        and ("prevalence_service" in text or "host_prevalence" in text)
+        and _USES_PREVALENCE.search(text)
     )
-    assert invoked_by == [], (
-        f"prevalence_service now has callers: {invoked_by}. It reads the same "
-        f"indices as the log context on a different rhythm, so the enrichment "
-        f"direction's 6h expectation and collector_output warrant in "
-        f"{BACKLOG_ITEM} are now sized against two producers. Re-derive the "
-        f"interval, or give prevalence its own direction in the spec."
+    assert invoked_by == ["services/context_gathering/siem_source.py"], (
+        f"prevalence_service now has callers beyond the gathering stage's "
+        f"SIEM source: {invoked_by}. It reads the same indices as the log "
+        f"context on a different rhythm, so the enrichment direction's 6h "
+        f"expectation and collector_output warrant in {BACKLOG_ITEM} are now "
+        f"sized against two producers. Re-derive the interval, or give "
+        f"prevalence its own direction in the spec."
+    )
+
+    # The second link: the gathering stage itself must still be dormant. When
+    # it is wired into `alert_body_task` — which is the point of the whole
+    # stage — prevalence starts running per alert and this warrant has to be
+    # re-derived. That is the moment to notice, and it is the only moment the
+    # notice is cheap.
+    gathering_callers = sorted(
+        p for p, text in sources.items()
+        if not p.startswith("services/context_gathering/")
+        and _USES_GATHERING.search(text)
+    )
+    assert gathering_callers == [], (
+        f"the gathering stage is now reachable from {gathering_callers}. It "
+        f"queries the log store per alert through SiemSource, and its "
+        f"prevalence templates query it three more times, so the enrichment "
+        f"direction in {BACKLOG_ITEM} now has a second producer with its own "
+        f"rhythm. Re-derive the 6h expectation before this ships."
     )

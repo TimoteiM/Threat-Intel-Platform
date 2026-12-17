@@ -805,10 +805,18 @@ def test_every_declared_template_has_a_source_or_is_declined():
         ANSWERS as EDR_ANSWERS, NO_FIELD,
     )
     from app.services.context_gathering.siem_source import (
-        ANSWERS as SIEM_ANSWERS, DECLINED,
+        ANSWERS as SIEM_ANSWERS, DECLINED, PREVALENCE_FIELDS,
     )
 
-    covered = set(EDR_ANSWERS) | set(SIEM_ANSWERS) | set(DECLINED) | set(NO_FIELD)
+    # `PREVALENCE_FIELDS` is the third routing table and had to be added here
+    # when it appeared: a prevalence template is answered by
+    # `SiemSource.prevalence`, not by `query`, so `ANSWERS` does not and must
+    # not list it. This test is what caught the two new templates having no
+    # route at all.
+    covered = (
+        set(EDR_ANSWERS) | set(SIEM_ANSWERS) | set(DECLINED) | set(NO_FIELD)
+        | set(PREVALENCE_FIELDS)
+    )
     orphans = sorted(set(pb.TEMPLATES) - covered)
     # **No orphans left.** This asserted `["pipe_creator", "process_tree"]`
     # until backlog 54: both are now answered by `SiemSource`, which holds

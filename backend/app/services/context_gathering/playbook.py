@@ -30,14 +30,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping
 
-#: The join keys a template can pivot on. These are the selector names an
-#: agent fills with tokens, and the only vocabulary it has.
-SELECTORS = ("host", "user", "hash", "ip", "process", "pipe")
-
 #: Source kinds. A tenant's map says which platform answers each.
 SIEM = "siem"
 EDR = "edr"
 SOURCE_KINDS = (SIEM, EDR)
+
+#: What a template comes back with. Declared on the template, because the two
+#: are not interchangeable and a caller cannot tell them apart by looking.
+#:
+#: `EVENTS` is a list of normalised events — the record keeps them, dedups
+#: them on `key`, and the stop rule counts them.
+#:
+#: `PREVALENCE` is **an answer about a population**: how many hosts carried a
+#: value, which ones, and whether that list is all of them. It is not events
+#: and must not be modelled as events. Falcon's `hash_prevalence` does exactly
+#: that today — it returns the matching alert records, capped at
+#: `MAX_DETECTIONS = 50` — so a host count taken from them is a floor
+#: presented as a count, which is the defect backlog 55 exists to fix. An
+#: estate-wide population has no bound to sample safely: the honest shape is a
+#: count that carries its own completeness.
+EVENTS = "events"
+PREVALENCE = "prevalence"
+ANSWER_KINDS = (EVENTS, PREVALENCE)
 
 
 @dataclass(frozen=True)
@@ -62,6 +76,11 @@ class QueryTemplate:
     #: answer, where re-running a process tree on every result is the runaway
     #: loop in §5.
     pivotable: bool = False
+    #: What this template comes back with — `EVENTS` or `PREVALENCE`. Declared
+    #: here beside `declared_calls` for the same reason: the shape of a
+    #: template's result is a property of the template, knowable before it
+    #: runs, and not something a reader should infer from what came back.
+    answers_with: str = EVENTS
 
 
 TEMPLATES: dict[str, QueryTemplate] = {t.name: t for t in (
@@ -196,7 +215,56 @@ TEMPLATES: dict[str, QueryTemplate] = {t.name: t for t in (
         source_kind=EDR,
         declared_calls=1,
     ),
+    # ── estate-wide prevalence from the SIEM store, added 2026-12-17 ──
+    #
+    # Backlog 55 step 4. The note on rows 4697/5140/5145 below said the
+    # class-specific question needed a `service_name_prevalence` template and
+    # that **no configured source could answer it**. That was true of Falcon
+    # (no service field) and of Exabeam (rows with no fields); it was never
+    # true of the Wazuh store, which carries `serviceName` on 207 events and
+    # `pipeName` on 1,005. What was missing was not a source but a way to ask
+    # a *population* question of it — `collect_for_alert` takes only
+    # `entity_host` and `entity_user`. `prevalence_service.host_prevalence`
+    # is that way, so these two become answerable.
+    #
+    # **`share_prevalence` is still not here.** `shareName` is on 2 events, so
+    # the answer would be a real negative about a field nobody populates —
+    # the same reason `source_address_logons` is declined and the absent
+    # `domain` template was never written.
+    QueryTemplate(
+        name="service_prevalence",
+        purpose="which other hosts have carried a service of this name",
+        selectors=("service",),
+        source_kind=SIEM,
+        declared_calls=3,   # count, distinct hosts, forwarded count
+        pivotable=True,     # one query whatever the answer
+        answers_with=PREVALENCE,
+    ),
+    QueryTemplate(
+        name="pipe_prevalence",
+        purpose="which other hosts have carried a named pipe of this name",
+        selectors=("pipe",),
+        source_kind=SIEM,
+        declared_calls=3,
+        pivotable=True,
+        answers_with=PREVALENCE,
+    ),
 )}
+
+
+#: The join keys a template can pivot on — the selector vocabulary.
+#:
+#: **Derived, because the hand-kept version had already drifted.** It was a
+#: literal tuple of six names, read by nothing, while `file_name_prevalence`
+#: and `ip_seen_anywhere` had been using `filename` — a seventh name the
+#: tuple never gained and nothing complained about. That is this codebase's
+#: tenth silent registry in miniature, and the rule
+#: (`docs/design/silent-registries.md`) is that a hand-kept list is acceptable
+#: only where something fails when it is incomplete. Nothing failed. So it is
+#: computed from the templates instead and cannot drift again.
+SELECTORS: tuple[str, ...] = tuple(sorted(
+    {selector for template in TEMPLATES.values() for selector in template.selectors}
+))
 
 
 #: event class -> the templates it always deserves.
@@ -207,8 +275,15 @@ PLAYBOOK: dict[str, tuple[str, ...]] = {
     # Sysmon 10, process access — 26% of the corpus on its own.
     "10": ("process_tree", "hash_prevalence"),
     # Sysmon 18 and 17, named pipe — 36% together.
-    "18": ("pipe_creator", "hash_prevalence"),
-    "17": ("pipe_creator", "hash_prevalence"),
+    #
+    # `pipe_prevalence` added 2026-12-17 (backlog 55 step 4). `pipe_creator`
+    # answers *who opened this pipe here*; the prevalence question — is this
+    # pipe name peculiar to this host or ordinary across the estate — is the
+    # one that separates a lateral-movement pipe from a product's own IPC,
+    # and `pipeName` is on 1,005 stored events. These two rows are 36% of the
+    # corpus, so this is the largest place the new template earns anything.
+    "18": ("pipe_creator", "pipe_prevalence", "hash_prevalence"),
+    "17": ("pipe_creator", "pipe_prevalence", "hash_prevalence"),
     # SQL logon failure — 5%.
     "18456": ("source_address_logons", "user_sessions"),
     # Account change — 1%.
@@ -266,18 +341,19 @@ PLAYBOOK: dict[str, tuple[str, ...]] = {
     "4688": ("hash_prevalence", "file_name_prevalence"),
     # 4697 service installed, 5140/5145 network share accessed.
     #
-    # **These three are the ones that need something new, and I have not
-    # added it.** The class-specific question — which service binary, which
-    # share, and has either been seen elsewhere — would need a
-    # `service_name_prevalence` / `share_name_prevalence` template, and
-    # **no configured source can answer either**: Falcon's alerts API has no
-    # service or share field, and the Exabeam search returns rows with no
-    # fields at all. A template with no source produces `check_failed` on
-    # every alert, which is what the absent `domain` template already taught.
+    # **The service half is answered as of 2026-12-17; the share half is
+    # still not.** This note used to say that no configured source could
+    # answer either. That was true of Falcon (no service or share field) and
+    # of Exabeam (rows with no fields), and it was never true of the Wazuh
+    # store — `serviceName` is on 207 events. What was missing was a way to
+    # ask a *population* question of it, which `service_prevalence` now is.
     #
-    # So these rows carry what IS answerable and the gap is recorded rather
-    # than papered over with a template that cannot run.
-    "4697": ("user_sessions", "file_name_prevalence"),
+    # `share_prevalence` remains unwritten on the measurement: `shareName` is
+    # on 2 events, so the answer would be a real negative about a field
+    # nobody populates. The rows below therefore carry what IS answerable and
+    # the remaining gap is still recorded rather than papered over with a
+    # template that cannot run — what the absent `domain` template taught.
+    "4697": ("user_sessions", "service_prevalence"),
     "5140": ("host_logons", "user_sessions"),
     "5145": ("host_logons", "user_sessions"),
 }

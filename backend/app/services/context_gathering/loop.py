@@ -127,6 +127,19 @@ class QueryOutcome:
     reason: str = ""
     kept: int = 0
     absence: dict[str, Any] | None = None
+    #: A population answer, for a `PREVALENCE` template. Carries its own
+    #: completeness, so a truncated host list cannot be read as a host count.
+    #:
+    #: **A separate channel from `events`, deliberately.** A prevalence answer
+    #: is about a population; an event is one occurrence. Putting a count in
+    #: `events` would make `_keep`'s dedup and the stop rule's event count
+    #: operate on something that is not an event, and would let a reader take
+    #: `len(events)` for a prevalence. The two never both populate.
+    #:
+    #: **Tokenised, like everything else the record holds.** The answer names
+    #: hosts, and a real hostname in the record is the one thing this
+    #: arrangement exists to prevent.
+    answer: dict[str, Any] | None = None
 
     def as_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -144,6 +157,8 @@ class QueryOutcome:
             out["reason"] = self.reason
         if self.absence is not None:
             out["absence"] = self.absence
+        if self.answer is not None:
+            out["answer"] = self.answer
         return out
 
 
@@ -297,6 +312,12 @@ def _run_one(
             ).as_json(),
         )
 
+    if template.answers_with == pb.PREVALENCE:
+        return _run_prevalence(
+            boundary=boundary, source=source, template=template,
+            token_arguments=token_arguments, resolved=resolved, origin=origin,
+        )
+
     try:
         raw_events = source.query(template.name, resolved)
     except Exception as exc:  # noqa: BLE001 - every source failure is this
@@ -324,6 +345,148 @@ def _run_one(
         events=tokenised,
         reason="" if tokenised else "the source answered with no matching events",
     )
+
+
+#: Answer keys that carry a real value and must never reach the record as one.
+#:
+#: `value` is the thing that was asked about — a service or pipe name the agent
+#: supplied as a token and that was detokenised for the query. It goes back as
+#: the **token**, from `token_arguments`, rather than being re-tokenised: the
+#: argument is already in the record under that token, and tokenising the
+#: detokenised value again could mint a second token for one thing, which is
+#: the "two tokens, one machine" defect the selector tokenisation exists to
+#: avoid.
+#:
+#: `description` is prose built by the service from the real host names and the
+#: real value. It is **dropped**, not tokenised: every fact in it is present in
+#: the structured fields beside it, and running a detector over prose is how
+#: identifiers reached the model on the path this stage replaced. A reader
+#: builds its own line from the tokenised parts.
+_ANSWER_PROSE = ("description",)
+
+
+def _tokenise_answer(
+    boundary: tb.TokenBoundary,
+    answer: Mapping[str, Any],
+    token_arguments: Mapping[str, str],
+) -> dict[str, Any]:
+    """A prevalence answer with every estate identifier replaced by a token.
+
+    The hosts are tokenised with `tokenize_value(..., "HOST")` rather than
+    through `tokenize()`: a bare hostname carries no key beside it and the
+    pattern pass cannot tell `EXPDC001` from an ordinary word — the measured
+    reason `_tokenise_selectors` declares its kinds instead of guessing.
+    """
+    out = {k: v for k, v in answer.items() if k not in _ANSWER_PROSE}
+
+    hosts = out.get("hosts")
+    if isinstance(hosts, Mapping):
+        values = hosts.get("values")
+        if isinstance(values, list):
+            out["hosts"] = {
+                **hosts,
+                "values": [
+                    {
+                        **entry,
+                        "value": boundary.tokenize_value(str(entry.get("value") or ""), "HOST"),
+                    }
+                    if isinstance(entry, Mapping) and entry.get("value") else entry
+                    for entry in values
+                ],
+            }
+
+    # The subject of the question, as the token the caller gave us.
+    #
+    # **Only when there is exactly one**, otherwise the key is dropped. With
+    # two selectors there is no way to tell which one the service's `value`
+    # refers to, and guessing would put a real value in the record whenever
+    # the guess was wrong. Both prevalence templates are single-selector
+    # today; dropping is the failure that cannot leak.
+    if "value" in out:
+        if len(token_arguments) == 1:
+            out["value"] = next(iter(token_arguments.values()))
+        else:
+            del out["value"]
+    return out
+
+
+def _run_prevalence(
+    *,
+    boundary: tb.TokenBoundary,
+    source: Any,
+    template: pb.QueryTemplate,
+    token_arguments: Mapping[str, str],
+    resolved: Mapping[str, str],
+    origin: str,
+) -> QueryOutcome:
+    """One prevalence template: an answer about a population, tokenised.
+
+    **`empty` is not among the outcomes.** A prevalence of zero other hosts is
+    a real, useful answer — the value is peculiar to this machine — and it is
+    `collected`. The only non-answer is `check_failed`: a source that cannot
+    answer population questions at all, or one whose own answer carries a
+    refusal because the cluster could not be read.
+    """
+    outcome = QueryOutcome(
+        source=source.name, source_kind=template.source_kind,
+        template=template.name, purpose=template.purpose,
+        arguments=dict(token_arguments), origin=origin, status="check_failed",
+    )
+
+    ask = getattr(source, "prevalence", None)
+    if not callable(ask):
+        # Named, never an empty result. A source that answers events but not
+        # populations is a gap in the source, not an absence in the estate.
+        outcome.reason = (
+            f"{source.name} answers no population questions, so "
+            f"{template.name} could not be asked"
+        )
+        outcome.absence = absent(
+            CHECK_FAILED,
+            f"{source.name} cannot answer a prevalence question, so where this "
+            f"value appears is unknown — not nowhere.",
+            raw=source.name,
+        ).as_json()
+        return outcome
+
+    try:
+        answer = ask(template.name, dict(resolved))
+    except Exception as exc:  # noqa: BLE001 - every source failure is this
+        outcome.reason = f"{source.name} could not be read ({type(exc).__name__})"
+        outcome.absence = absent(
+            CHECK_FAILED,
+            f"{source.name} could not be read, so where this value appears is "
+            f"unknown — not nowhere.",
+            raw=source.name,
+        ).as_json()
+        return outcome
+
+    if not isinstance(answer, Mapping):
+        outcome.reason = (
+            f"{source.name} answered {template.name} with "
+            f"{type(answer).__name__}, not a prevalence answer"
+        )
+        outcome.absence = absent(
+            CHECK_FAILED,
+            f"{source.name} returned a shape this loop cannot read, so where "
+            f"this value appears is unknown — not nowhere.",
+            raw=source.name,
+        ).as_json()
+        return outcome
+
+    tokenised = _tokenise_answer(boundary, answer, token_arguments)
+    refusal = tokenised.get("refusal")
+    if refusal:
+        outcome.answer = tokenised
+        outcome.reason = str(
+            refusal.get("reason") if isinstance(refusal, Mapping) else refusal
+        )[:300]
+        outcome.absence = refusal if isinstance(refusal, dict) else None
+        return outcome
+
+    outcome.status = "collected"
+    outcome.answer = tokenised
+    return outcome
 
 
 def gather(

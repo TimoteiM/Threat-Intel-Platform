@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.services.context_gathering import event_fields as ef
@@ -81,6 +81,34 @@ MAX_HITS = 200
 #: neither — see the comment at the call site.
 _BY_HOST = frozenset({"host_logons", "process_tree", "pipe_creator"})
 _BY_USER = frozenset({"user_sessions", "user_risk_timeline"})
+
+#: The prevalence templates, and the index field each asks about.
+#:
+#: Deliberately **not** in `ANSWERS`: those are the event templates `query`
+#: serves, and the loop routes a `PREVALENCE` template to `prevalence()`
+#: instead. Keeping the two tables apart is what makes a misrouted template
+#: raise rather than silently return no events.
+#:
+#: The field paths are the dotted spellings the index uses. Backlog 55 probed
+#: this family read-only on 2026-10-22 against 40 concrete indices with values
+#: taken *out of the index*: `term` on `data.win.eventdata.image` returned 10,
+#: so these fields are mapped `keyword` and are directly term-queryable. The
+#: counts behind each: `serviceName` 207 events, `pipeName` 1,005.
+PREVALENCE_FIELDS = {
+    "service_prevalence": "data.win.eventdata.serviceName",
+    "pipe_prevalence": "data.win.eventdata.pipeName",
+}
+
+#: How far back a prevalence question looks, anchored on the **alert's** time
+#: rather than on `now`, so the same alert gives the same answer whenever it is
+#: re-run.
+#:
+#: `calibrated_on_self`: seven days is long enough to tell "ordinary here" from
+#: "peculiar to this host" and short enough to touch seven daily indices rather
+#: than the retention's 120. It is a choice, not a measurement — which is why
+#: `Prevalence` reports the window it used beside the number, so a reader is
+#: never left inferring it.
+PREVALENCE_LOOKBACK = timedelta(days=7)
 
 
 @dataclass
@@ -179,6 +207,57 @@ class SiemSource:
         elif template == "pipe_creator":
             logs = _pipe_creator(logs, str(arguments.get("pipe") or ""))
         return logs
+
+    def prevalence(self, template: str, arguments: dict[str, str]) -> dict[str, Any]:
+        """Answer a population question: where else has this value appeared.
+
+        Separate from `query` because the answer is separate — a count with a
+        host list and its own completeness, not events. The loop dispatches on
+        the template's declared `answers_with`, so neither method ever sees
+        the other's templates.
+
+        **Not `collect_for_alert`.** That path takes `entity_host` and
+        `entity_user` and nothing else: it answers what happened around this
+        alert and can never answer where else a value occurs (backlog 55).
+        This goes through `prevalence_service`, which carries the tenant pin
+        as a required positional.
+        """
+        field_name = PREVALENCE_FIELDS.get(template)
+        self.asked.append((template, str(arguments.get("service")
+                                         or arguments.get("pipe") or "")))
+        if field_name is None:
+            raise SourceUnavailable(
+                f"{self.name} cannot answer {template}: it is not a "
+                f"prevalence template this source knows"
+            )
+        value = ""
+        for selector in ("service", "pipe"):
+            if arguments.get(selector):
+                value = str(arguments[selector])
+                break
+        if not value:
+            raise SourceUnavailable(
+                f"{self.name} was asked {template} with no selector value")
+
+        from app.services.opensearch_tenants import integration_for
+        from app.services.prevalence_service import host_prevalence
+
+        integration = integration_for(self.tenant_id)
+        if integration is None:
+            raise SourceUnavailable(
+                f"{self.name} has no OpenSearch integration for tenant "
+                f"{self.tenant_id}, so {template} was not asked"
+            )
+
+        end = _as_utc(self.alert_time)
+        result = host_prevalence(
+            integration,
+            field=field_name,
+            value=value,
+            start=end - PREVALENCE_LOOKBACK,
+            end=end,
+        )
+        return result.as_json()
 
 
 def _process_tree(logs: list[dict[str, Any]], process: str) -> list[dict[str, Any]]:

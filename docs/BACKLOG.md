@@ -3294,22 +3294,71 @@ one tenant's hosts a value has appeared, in one window.
   "never grouped", and `count_value()` returning a `lower_bound` absence when
   the bucket list was truncated or a shard did not answer.
 
-**`prevalence_service` has no caller**, by design, and
-`test_estate_lookup_consumers` now guards that: the enrichment direction's 6h
-expectation and `collector_output` warrant (backlog 18) are sized against one
-producer, and a read path with no caller has no rhythm. The moment anything
-invokes it, that test fails and the interval has to be re-derived or
-prevalence given its own direction. The guard was also what caught `count()`
-itself being added, which is the test working rather than the test being in
-the way.
+### Step 4 is built, 2026-12-17 — two templates and an answer channel
+
+The question a prevalence template returns is **not events**, and this is the
+design decision the step turned on. Falcon's `hash_prevalence` models it as
+events today — it returns the matching alert records, capped at
+`MAX_DETECTIONS = 50` — so a host count taken from them is already a floor
+presented as a count. An estate-wide population has no bound you can sample
+safely, so the shape has to be a count carrying its own completeness.
+
+* **`QueryTemplate.answers_with`** — `EVENTS` or `PREVALENCE`, declared beside
+  `declared_calls` for the same reason: the shape of a result is a property of
+  the template, knowable before it runs.
+* **`QueryOutcome.answer`** — a separate channel from `events`; the two never
+  both populate. A count in `events` would be deduped on a `key` it does not
+  have and counted by the stop rule as occurrences it does not represent.
+* **`empty` is not among a prevalence outcome's statuses.** Zero other hosts
+  is a real and useful answer — the value is peculiar to this machine — so it
+  is `collected`. The only non-answer is `check_failed`.
+* **The answer is tokenised.** It names hosts, and a real hostname in the
+  record is the one thing the stage exists to prevent. Hosts go through
+  `tokenize_value(..., "HOST")`; the subject comes back as the record's own
+  token argument rather than the service's copy of the real value; and the
+  service's prose `description` is **dropped** rather than tokenised, because
+  running a detector over prose is how identifiers reached the model on the
+  path this stage replaced. A mutation removing the tokenisation fails the
+  leak test, which asserts over the whole serialised outcome rather than field
+  by field.
+* **`service_prevalence` and `pipe_prevalence`**, SIEM, pivotable, three
+  declared calls each. `service_prevalence` replaces the gap recorded on row
+  4697, whose note said no configured source could answer the service
+  question — true of Falcon and Exabeam, never true of the Wazuh store.
+  `pipe_prevalence` joins rows 17 and 18, which are 36% of the corpus.
+* **`share_prevalence` is still not written**: `shareName` is on 2 events.
+* **`SELECTORS` is now derived from the templates.** It was a hand-kept tuple
+  of six, read by nothing, while `filename` had been in use by two templates
+  and never added — the tenth silent registry in miniature, caught by adding
+  the seventh and eighth names to it.
+* `SiemSource.prevalence()` is separate from `query()`, with its own routing
+  table, so a misrouted template raises rather than quietly returning no
+  events. The lookback is 7 days anchored on the **alert's** time, not `now`,
+  so re-running an alert gives the same answer; `calibrated_on_self`, and
+  reported beside the number.
+
+**The chain still has no live caller**, and
+`test_estate_lookup_consumers` now guards it in two links: `prevalence_service`
+is reached only from `SiemSource`, and the gathering stage is reached from
+nothing in `app/`. The enrichment direction's 6h expectation and
+`collector_output` warrant (backlog 18) are sized against one producer, and a
+read path with no live caller has no rhythm. Wiring the gathering stage into
+`alert_body_task` — the point of the whole stage — fails that test, which is
+the cheap moment to re-derive the interval.
+
+That guard earned itself three times in one day: it caught `count()` being
+added, then `prevalence_service` being called, and twice it was caught
+**matching prose** — a docstring naming `search_all`, then a comment naming
+`prevalence_service.host_prevalence`. Its predicates now match an import or a
+call. A guard whose predicate is a word guards the documentation.
 
 **Not built, and step 3 is now a deliberate no:**
 
-* Step 4 — the templates (`service_prevalence`, `pipe_prevalence`, the SIEM
-  half of `hash_prevalence`). The helper they need now exists; what is still
-  missing is a `QueryTemplate` kind that returns a prevalence answer rather
-  than events, since `QueryOutcome` carries `events` and a prevalence row is a
-  count with a host list.
+* The SIEM half of `hash_prevalence`. The template exists and is routed to
+  Falcon; pointing it at the SIEM store as well needs a second source
+  answering one template, which `_resolve` (one source per kind) does not do
+  today. Left alone deliberately: `hash_prevalence` is in nine playbook rows
+  and changing where it goes is a bigger change than adding a template.
 * **Step 3's field allow-list is withdrawn as specified.** `ALIASES` holds 21
   logical groups of *last path segments*, not the dotted paths a query uses,
   and the 323 measured names have never been resolved into a verified
