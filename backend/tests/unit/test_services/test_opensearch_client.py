@@ -321,3 +321,207 @@ def test_a_cluster_that_will_not_open_a_pit_is_still_queried():
     client.close()
     assert result.consistent is False
     assert len(result.hits) == 1
+
+
+# --- coverage: matched, returned, complete -----------------------------------
+#
+# Backlog 55's blocker: `search_all` reported no total, so every prevalence
+# answer it could give was a floor presented as a number.
+
+def test_without_track_total_the_match_count_is_absent_not_zero():
+    """The dangerous direction. A caller that did not ask for a total must not
+    be able to read one, and must not read "nothing asked" as "nothing matched".
+
+    This is the default path, so it is the one every existing caller is on.
+    """
+    from app.services.absence import CHECK_FAILED, is_absent, reason_of
+
+    def handler(request):
+        if request.url.path.endswith("/_search/point_in_time"):
+            return httpx.Response(400, text="no pit")
+        body = request.read().decode()
+        assert '"track_total_hits":false' in body.replace(" ", ""), (
+            "the default must still not ask the cluster to count"
+        )
+        return httpx.Response(200, json={"hits": {"hits": [
+            {"_index": "i", "_id": "a", "_source": {}, "sort": [1, "a"]}]}})
+
+    client = _client(handler)
+    result = client.search_all(
+        indices=["i"], query={"match_all": {}},
+        sort=[{"timestamp": "asc"}, {"_id": "asc"}], page_size=10, max_hits=10,
+    )
+    client.close()
+
+    coverage = result.coverage
+    assert coverage.matched is None
+    assert coverage.returned == 1
+    assert coverage.complete is False, (
+        "one hit and no total is not a complete read; it is an unmeasured one"
+    )
+    value = coverage.matched_value()
+    assert is_absent(value), "an uncounted total must not come back as a number"
+    assert reason_of(value) and CHECK_FAILED in str(value.kind)
+    assert "not zero" in coverage.describe() or "not counted" in coverage.describe()
+
+
+def test_track_total_reports_an_exact_count_and_calls_the_read_complete():
+    """The positive control for the test above: with a total asked for and the
+    whole population returned, `complete` must actually be True — otherwise the
+    refusal above would pass while the feature does nothing."""
+    def handler(request):
+        if request.url.path.endswith("/_search/point_in_time"):
+            return httpx.Response(400, text="no pit")
+        return httpx.Response(200, json={"hits": {
+            "total": {"value": 2, "relation": "eq"},
+            "hits": [
+                {"_index": "i", "_id": "a", "_source": {}, "sort": [1, "a"]},
+                {"_index": "i", "_id": "b", "_source": {}, "sort": [2, "b"]},
+            ],
+        }})
+
+    client = _client(handler)
+    result = client.search_all(
+        indices=["i"], query={"match_all": {}},
+        sort=[{"timestamp": "asc"}, {"_id": "asc"}], page_size=10, max_hits=10,
+        track_total=True,
+    )
+    client.close()
+
+    coverage = result.coverage
+    assert coverage.matched == 2
+    assert coverage.returned == 2
+    assert coverage.complete is True
+    assert coverage.matched_value() == 2
+
+
+def test_a_capped_total_is_a_floor_and_never_an_int():
+    """OpenSearch stops counting at the limit and says so with `relation: gte`.
+    "at least 10,000" read as "10,000" is the defect this whole type exists for.
+    """
+    from app.services.absence import LOWER_BOUND, is_absent
+
+    def handler(request):
+        if request.url.path.endswith("/_search/point_in_time"):
+            return httpx.Response(400, text="no pit")
+        return httpx.Response(200, json={"hits": {
+            "total": {"value": 10000, "relation": "gte"},
+            "hits": [{"_index": "i", "_id": "a", "_source": {}, "sort": [1, "a"]}],
+        }})
+
+    client = _client(handler)
+    result = client.search_all(
+        indices=["i"], query={"match_all": {}},
+        sort=[{"timestamp": "asc"}, {"_id": "asc"}], page_size=1, max_hits=1,
+        track_total=10000,
+    )
+    client.close()
+
+    coverage = result.coverage
+    assert coverage.matched == 10000
+    assert coverage.relation == "gte"
+    assert coverage.complete is False
+    value = coverage.matched_value()
+    assert is_absent(value) and value.kind == LOWER_BOUND
+    # `absent()` stringifies `raw` by design, so the floor travels as text.
+    assert value.raw == "10000", "the floor travels, so the reader has the number"
+    assert "at least" in coverage.describe()
+
+
+def test_count_asks_the_count_api_and_returns_an_exact_coverage():
+    """The prevalence primitive. It must hit `_count` — not `_search` with a
+    size of 0 — because the point is to not read documents at all."""
+    paths: list[str] = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={
+            "count": 207,
+            "_shards": {"total": 120, "successful": 120, "skipped": 0, "failed": 0},
+        })
+
+    client = _client(handler)
+    coverage = client.count(indices=["wazuh-alerts-4.x-2026.10.22"],
+                            query={"term": {"data.win.eventdata.serviceName": "x"}})
+    client.close()
+
+    assert any(p.endswith("/_count") for p in paths), paths
+    assert coverage.matched == 207
+    assert coverage.relation == "eq"
+    assert coverage.matched_value() == 207
+
+
+def test_a_count_with_a_failed_shard_is_a_floor():
+    """A partial count is smaller than the truth, and before this it would have
+    read as a smaller population. Named, not counted."""
+    from app.services.absence import LOWER_BOUND, is_absent
+
+    def handler(request):
+        return httpx.Response(200, json={
+            "count": 150,
+            "_shards": {"total": 120, "successful": 118, "skipped": 0, "failed": 2},
+        })
+
+    client = _client(handler)
+    coverage = client.count(indices=["i"], query={"match_all": {}})
+    client.close()
+
+    assert coverage.matched == 150
+    assert coverage.relation == "gte"
+    value = coverage.matched_value()
+    assert is_absent(value) and value.kind == LOWER_BOUND
+
+
+def test_distinct_values_over_no_indices_asks_nothing_and_measures_nothing():
+    """`asked` is False, so `count_value()` is an absence. The prevalence
+    helper cannot reach this — it resolves indices first — so it is tested
+    where it lives."""
+    from app.services.absence import is_absent
+
+    def handler(request):  # pragma: no cover - must not be called
+        raise AssertionError("no request should be made when there is no index")
+
+    client = _client(handler)
+    result = client.distinct_values(indices=[], query={"match_all": {}},
+                                   field="agent.name")
+    client.close()
+    assert result.asked is False
+    assert result.names == ()
+    assert is_absent(result.count_value())
+
+
+def test_distinct_values_keeps_the_order_the_cluster_gave():
+    """Most documents first is the cluster's own ordering, and it is the one an
+    analyst wants: the busiest host is the one to look at."""
+    def handler(request):
+        return httpx.Response(200, json={
+            "hits": {"hits": []},
+            "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+            "aggregations": {"values": {
+                "buckets": [
+                    {"key": "BUSY", "doc_count": 900},
+                    {"key": "QUIET", "doc_count": 2},
+                ],
+                "sum_other_doc_count": 0,
+            }},
+        })
+
+    client = _client(handler)
+    result = client.distinct_values(indices=["i"], query={"match_all": {}},
+                                    field="agent.name")
+    client.close()
+    assert result.names == ("BUSY", "QUIET")
+    assert result.values[0] == ("BUSY", 900)
+    assert result.count_value() == 2
+
+
+def test_counting_nowhere_is_not_counting_zero():
+    """No indices means there was nowhere to ask. The absence convention's
+    oldest trap, one layer down."""
+    def handler(request):  # pragma: no cover - must not be called
+        raise AssertionError("no request should be made when there is no index")
+
+    client = _client(handler)
+    coverage = client.count(indices=[], query={"match_all": {}})
+    client.close()
+    assert coverage.matched is None

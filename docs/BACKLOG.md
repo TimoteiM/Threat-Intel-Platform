@@ -3229,3 +3229,104 @@ re-normalisation. Distinct from the Falcon IOC scope gap (backlog 50), which
 
 Deliberately **not started** — it is the ceiling and it is wanted, but after
 the ground-truth exercise, not before it.
+
+### Step 1 is built, 2026-12-17, on branch `query-shaping` — steps 2–4 are not
+
+Taken from the aSIEMmetry agent platform
+(`/home/expert/apps/asiemmetry-agents/asiemmetry-multi-agent`), which runs
+these rules against a Wazuh index with the same template as ours.
+
+**Built:**
+
+* `OpenSearchClient.count(indices, query) -> Coverage` — `_count`, so no
+  documents are read. **A count whose shards did not all answer comes back
+  `relation="gte"`**, which was not in the plan above and is the same defect
+  one layer down: a partial count is smaller than the truth and would have
+  read as a smaller population.
+* `search_all(..., track_total=…)` — off by default, deliberately: the
+  default is what every existing caller has been getting, and counting on
+  every alert's log window to fix a claim only the prevalence callers make
+  is the wrong trade. `True` for exact, an int for a bounded count.
+* `Coverage` — `(matched, relation, returned, truncated)` with `complete`
+  derived and `matched_value()` returning an int, a `lower_bound` absence or
+  a `check_failed` absence. **Rule 21 as a type**: it cannot be read as a
+  bare number, which `total_available` can. Read `result.coverage`.
+* `app/services/opensearch_query_shaping.py` — the shaping rules:
+  `.keyword` stripped, `data.win.` backslashes re-escaped to the stored
+  doubled form, misplaced body keys hoisted, bool clauses left beside `bool`
+  folded in (with `minimum_should_match: 1`, which changes an *answer* and
+  not just a parse), and refusals in words for what cannot be guessed.
+
+### Step 2 is built, 2026-12-17 — `app/services/prevalence_service.py`
+
+`host_prevalence(integration, *, field, value, start, end)` — on how many of
+one tenant's hosts a value has appeared, in one window.
+
+* **The pin is mandatory structurally, not by convention.** The helper takes a
+  `TenantIntegration` *positionally* and refuses one that is not `configured`,
+  and `configured` already requires a tenant field and at least one value. The
+  spec asked for "mandatory in the signature, not a default"; a required
+  positional carrying the pin is stronger than a required keyword, because
+  there is no name to misspell and no default to inherit. Contrast
+  `alert_log_context_service.build_query`, which pins under
+  `if tenant_field and tenant_values:` — correct for its one caller and the
+  exact shape this step was told not to repeat.
+* **A value on the manager is not a value on a host.** A forwarded alert
+  carries the manager in `agent.name` with `agent.id` `000` and names no real
+  host, so those documents are excluded from the host enumeration and counted
+  separately. The answer reads "4 hosts, plus 112 forwarded documents whose
+  host is not recorded" — not "5 hosts", and not a quietly smaller number.
+  This was not in the step as specified; it came from the same measurement
+  that made `device_of` refuse the manager.
+* **`terms`, not `cardinality`.** `cardinality` is HyperLogLog++ and returns an
+  approximation carrying no error the reader can see. `terms` returns the host
+  *names* — what an analyst acts on — and `sum_other_doc_count > 0` says
+  exactly whether anything was left out. The populations here (207 and 1,005
+  events) are small enough that this is the better trade.
+* **Three calls, declared**, none fetching a document: `count()` for the
+  documents, `distinct_values()` for the hosts, `count()` for the forwarded.
+* **An unreadable cluster is `unknown`, not nowhere.** Every failure path
+  returns a refusal naming the reason, because "the value was seen nowhere" is
+  a conclusion an analyst acts on. A test asserts the password cannot appear
+  in one.
+* New on the client: `distinct_values(indices, query, field, limit)` →
+  `DistinctValues`, with `asked` separating "grouped, found nothing" from
+  "never grouped", and `count_value()` returning a `lower_bound` absence when
+  the bucket list was truncated or a shard did not answer.
+
+**`prevalence_service` has no caller**, by design, and
+`test_estate_lookup_consumers` now guards that: the enrichment direction's 6h
+expectation and `collector_output` warrant (backlog 18) are sized against one
+producer, and a read path with no caller has no rhythm. The moment anything
+invokes it, that test fails and the interval has to be re-derived or
+prevalence given its own direction. The guard was also what caught `count()`
+itself being added, which is the test working rather than the test being in
+the way.
+
+**Not built, and step 3 is now a deliberate no:**
+
+* Step 4 — the templates (`service_prevalence`, `pipe_prevalence`, the SIEM
+  half of `hash_prevalence`). The helper they need now exists; what is still
+  missing is a `QueryTemplate` kind that returns a prevalence answer rather
+  than events, since `QueryOutcome` carries `events` and a prevalence row is a
+  count with a host list.
+* **Step 3's field allow-list is withdrawn as specified.** `ALIASES` holds 21
+  logical groups of *last path segments*, not the dotted paths a query uses,
+  and the 323 measured names have never been resolved into a verified
+  inventory. A refusal built on a partial inventory is wrong in the direction
+  that removes a capability from everyone who reads it — how file hashes came
+  to be `out_of_scope` while `data.win.eventdata.hashes` held 2,626,536
+  documents across 190 hosts. `unknown_field_note(query, known)` is advisory
+  only and takes its vocabulary as an argument, so there is no tenth
+  hand-kept registry here. The allow-list waits on the inventory being
+  measured.
+
+**`shape_query`'s only caller is the step 2 helper below**, which itself has
+no caller. So no query this platform *sends today* is shaped by it: both steps
+are a capability rather than a behaviour change, and neither can be traced in
+the running system in the sense "before reporting a feature done" asks for,
+because there is no live path to trace. What was verified instead: both
+modules import and execute inside the running `api` container against its real
+dependency set, and the shaping seam is exercised through the helper rather
+than only against the rules (a mutation that bypasses `shape_query` fails two
+prevalence tests).

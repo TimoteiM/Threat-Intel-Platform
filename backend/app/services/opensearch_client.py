@@ -92,6 +92,198 @@ class SearchResult:
     consistency_absence: dict[str, Any] | None = None
     #: True when a PIT was requested. Separates "not asked" from "refused".
     consistency_requested: bool = False
+    #: `"eq"` when `total_available` is exact, `"gte"` when it is a floor
+    #: (OpenSearch stops counting at `track_total_hits`'s limit). Meaningless
+    #: while `total_available` is None, which is the default: nothing asked.
+    total_relation: str = "eq"
+
+    @property
+    def coverage(self) -> "Coverage":
+        """What this search covered — matched, returned, and whether that is all.
+
+        The reason to read this rather than the fields: `Coverage` cannot be
+        read as a bare number, and `total_available` can.
+        """
+        return Coverage(
+            matched=self.total_available,
+            relation=self.total_relation,
+            returned=len(self.hits),
+            truncated=self.truncated,
+        )
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """How much of what a search matched the caller actually read.
+
+    **Rule 21 as a type.** `a-bounded-read-is-a-sample`: a `limit` without a
+    sort or a total is a claim about what you did not see. The platform has
+    four recorded instances, and one was the control for another. A caller
+    holding `(hits, max_hits)` has to remember to ask whether the population
+    was larger; a caller holding this cannot read a count out of it without
+    also getting `complete`.
+
+    The precedent this is modelled on is aSIEMmetry's `domain/coverage.py`,
+    written after its analyst searched 4,104 script blocks with a window that
+    matched 44 events, read the 3 oldest, and answered that no script block
+    named the file — a search filtered on the file found it. A sample read as
+    a population is a wrong answer, not a partial one.
+
+    `matched` is `None` when nobody asked for a total, which is distinct from
+    zero and is the default: `search_all` does not count unless told to,
+    because exact totals over 23 million documents a day cost more than the
+    answer is usually worth.
+    """
+
+    #: Documents matching the query. `None`: not counted — not zero.
+    matched: int | None = None
+    #: `"eq"` exact, `"gte"` a floor.
+    relation: str = "eq"
+    #: Documents the caller actually received.
+    returned: int = 0
+    #: Whether the read stopped at its cap with more left.
+    truncated: bool = False
+
+    @property
+    def complete(self) -> bool:
+        """Whether `returned` is the whole population.
+
+        False whenever that cannot be established — an uncounted total and a
+        floor both answer False, because neither supports the claim.
+        """
+        if self.truncated or self.matched is None or self.relation != "eq":
+            return False
+        return self.returned >= self.matched
+
+    def matched_value(self) -> Any:
+        """`matched` as a number, or an `Absent` saying why it is not one.
+
+        The three answers a caller must not flatten: a count, a floor
+        (`lower_bound`), and nobody asked (`check_failed` — the check did not
+        run). Returning an int for the first two is how "at least 10" became
+        "10 hosts".
+        """
+        from app.services.absence import CHECK_FAILED, LOWER_BOUND, absent
+
+        if self.matched is None:
+            return absent(
+                CHECK_FAILED,
+                "No total was requested for this search, so how many documents "
+                "match is unknown — not zero. Pass track_total to count them.",
+            )
+        if self.relation != "eq":
+            return absent(
+                LOWER_BOUND,
+                f"At least {self.matched} documents match; the cluster stopped "
+                f"counting at that point, so the true number is higher.",
+                raw=self.matched,
+            )
+        return self.matched
+
+    def describe(self) -> str:
+        """One line a reader can act on, naming all three facts."""
+        if self.matched is None:
+            return (
+                f"{self.returned} event(s) read; how many match was not counted"
+                + (" (the read stopped at its cap)" if self.truncated else "")
+            )
+        at_least = "at least " if self.relation != "eq" else ""
+        if self.complete:
+            return f"{self.returned} event(s) read, which is all {at_least}{self.matched} that match"
+        return (
+            f"{self.returned} event(s) read of {at_least}{self.matched} that "
+            f"match — this is a sample, not the population"
+        )
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "matched": self.matched,
+            "relation": self.relation,
+            "returned": self.returned,
+            "truncated": self.truncated,
+            "complete": self.complete,
+            "description": self.describe(),
+        }
+
+
+@dataclass(frozen=True)
+class DistinctValues:
+    """The distinct values of one field, and whether that is all of them.
+
+    **A count after grouping can be a floor, and the floor is easy to miss**
+    because the number gets small and stops looking like a sample. A `terms`
+    aggregation returns at most `limit` buckets; the documents belonging to
+    every value that did not fit are summed into `other_docs`. So
+    `other_docs > 0` means there are more distinct values than came back —
+    "7 hosts" when the honest answer is "at least 7".
+
+    `asked` separates "the aggregation answered, with nothing" from "there was
+    nowhere to ask, or it did not come back". Both have an empty `values`, and
+    only one of them is a measurement.
+    """
+
+    field: str
+    #: `(value, doc_count)`, as the cluster ordered them (most documents first).
+    values: tuple[tuple[str, int], ...] = ()
+    #: Documents belonging to values that did not fit in `limit` buckets.
+    other_docs: int = 0
+    limit: int = 0
+    shards_failed: int = 0
+    #: Whether an aggregation actually ran and returned buckets.
+    asked: bool = False
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(value for value, _ in self.values)
+
+    @property
+    def complete(self) -> bool:
+        """Whether `values` is every distinct value there is.
+
+        `other_docs == 0` is the whole test: every matching document sits in a
+        returned bucket, so there is no value that failed to fit. A shard that
+        did not answer breaks it for the other reason — the documents it held
+        were never grouped at all.
+        """
+        return self.asked and self.other_docs == 0 and self.shards_failed == 0
+
+    def count_value(self) -> Any:
+        """How many distinct values, as a number or an `Absent` saying why not."""
+        from app.services.absence import CHECK_FAILED, LOWER_BOUND, absent
+
+        if not self.asked:
+            return absent(
+                CHECK_FAILED,
+                f"No aggregation on {self.field} ran, so how many distinct "
+                f"values there are is unknown — not zero.",
+                raw=self.field,
+            )
+        if not self.complete:
+            reason = (
+                f"{self.shards_failed} shard(s) did not answer"
+                if self.shards_failed
+                else f"{self.other_docs} document(s) belong to values beyond "
+                     f"the {self.limit} returned"
+            )
+            return absent(
+                LOWER_BOUND,
+                f"At least {len(self.values)} distinct {self.field} values; "
+                f"{reason}, so the true number is higher.",
+                raw=len(self.values),
+            )
+        return len(self.values)
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "field": self.field,
+            "values": [{"value": v, "documents": n} for v, n in self.values],
+            "distinct_returned": len(self.values),
+            "other_documents": self.other_docs,
+            "limit": self.limit,
+            "shards_failed": self.shards_failed,
+            "asked": self.asked,
+            "complete": self.complete,
+        }
 
 
 # A node that just failed is skipped for this long rather than being retried on
@@ -353,6 +545,108 @@ class OpenSearchClient:
         except Exception as exc:  # noqa: BLE001 — a leaked PIT expires on its own
             logger.info("Could not close PIT: %s", self._scrub(exc)[:160])
 
+    def distinct_values(
+        self,
+        *,
+        indices: Sequence[str],
+        query: dict[str, Any],
+        field: str,
+        limit: int = 50,
+    ) -> "DistinctValues":
+        """The distinct values of `field` among matching documents.
+
+        A `terms` aggregation with `size: 0` documents, so nothing is fetched.
+        Chosen over `cardinality` deliberately: `cardinality` is HyperLogLog++
+        and returns an **approximation** with no way for the reader to tell how
+        far off it is, which is a number that cannot carry its own error.
+        `terms` returns the values themselves — the host names, which are what
+        an analyst acts on — and `sum_other_doc_count` says exactly whether
+        anything was left out.
+
+        Populations here are small enough for that to be the better trade:
+        backlog 55 sizes `service_prevalence` at 207 events and
+        `pipe_prevalence` at 1,005.
+        """
+        empty = DistinctValues(field=field, limit=limit)
+        if not indices:
+            # Nowhere to ask. Not "no distinct values".
+            return empty
+        target = ",".join(indices)
+        payload, _node, _failures = self._request(
+            "POST", f"/{target}/_search",
+            json_body={
+                "size": 0,
+                "query": query,
+                "track_total_hits": False,
+                "aggs": {"values": {"terms": {"field": field, "size": max(1, int(limit))}}},
+            },
+            params={"ignore_unavailable": "true", "allow_no_indices": "true"},
+        )
+        agg = (payload.get("aggregations") or {}).get("values") or {}
+        buckets = agg.get("buckets")
+        if not isinstance(buckets, list):
+            # The aggregation did not come back at all. Distinct from an empty
+            # one, which is a real answer about a real population.
+            return empty
+        shards = payload.get("_shards") or {}
+        return DistinctValues(
+            field=field,
+            values=tuple(
+                (str(b.get("key")), int(b.get("doc_count") or 0))
+                for b in buckets if isinstance(b, dict) and b.get("key") is not None
+            ),
+            other_docs=int(agg.get("sum_other_doc_count") or 0),
+            limit=limit,
+            shards_failed=int(shards.get("failed") or 0),
+            asked=True,
+        )
+
+    def count(
+        self,
+        *,
+        indices: Sequence[str],
+        query: dict[str, Any],
+    ) -> Coverage:
+        """How many documents match, without reading any of them.
+
+        **This is the method backlog 55 calls "the whole of the real work".**
+        Every estate-wide question — service prevalence, pipe prevalence, the
+        SIEM half of hash prevalence — is a count, and until now the only way
+        to ask was `search_all`, which reports no total at all
+        (`track_total_hits: False`, for a good reason: exact totals over
+        billions of documents cost more than the answer is usually worth). So
+        every prevalence answer this platform could give was a floor presented
+        as a number, which is the defect `(rows, total, complete)` exists for.
+
+        `_count` is the right primitive because it returns no documents: the
+        cost is the matching, not the fetching or the sorting. It is still not
+        free — a broad query over 120 indices is a broad query — so it is a
+        separate call a caller opts into, never folded into `search_all`.
+
+        **A partial count is a floor, and says so.** `_count` reports its
+        shards; if any failed, the number is what the surviving shards hold
+        and the true one is higher. That arrives as `relation="gte"`, so
+        `matched_value()` hands back a `lower_bound` absence rather than an
+        int. Before this, a shard failure would have read as a smaller
+        population.
+        """
+        if not indices:
+            # Not zero. Nothing was asked, because there was nowhere to ask.
+            return Coverage(matched=None)
+        target = ",".join(indices)
+        payload, _node, _failures = self._request(
+            "POST", f"/{target}/_count",
+            json_body={"query": query},
+            params={"ignore_unavailable": "true", "allow_no_indices": "true"},
+        )
+        shards = payload.get("_shards") or {}
+        failed = int(shards.get("failed") or 0)
+        return Coverage(
+            matched=int(payload.get("count") or 0),
+            relation="gte" if failed else "eq",
+            returned=0,
+        )
+
     def search_all(
         self,
         *,
@@ -364,6 +658,7 @@ class OpenSearchClient:
         max_hits: int = 500,
         use_pit: bool = True,
         pit_keep_alive: str = "2m",
+        track_total: bool | int = False,
     ) -> SearchResult:
         """Every matching hit up to `max_hits`, paged with `search_after`.
 
@@ -371,6 +666,16 @@ class OpenSearchClient:
         can loop or skip. The caller passes `_id`; this is not enforced here
         because a caller may have a better one, but it is the reason `_id` is in
         every sort this module is given.
+
+        `track_total` asks the cluster how many documents match, so the result
+        can say whether what came back is the population or a sample. It is
+        **off by default and that default is deliberate** — it is what every
+        existing caller has been getting, and turning it on globally would
+        change the cost of every alert's log window to fix a claim only the
+        prevalence callers make. Pass `True` for an exact count, or an int for
+        a bounded one (`10_000` counts to ten thousand and then reports a
+        floor). Read the answer through `result.coverage`, not through
+        `total_available`: the first cannot be mistaken for a plain number.
         """
         result = SearchResult(indices_searched=list(indices))
         if not indices or max_hits <= 0:
@@ -404,6 +709,7 @@ class OpenSearchClient:
                 result=result, target=target, query=query, sort=sort,
                 source_fields=source_fields, page_size=page_size, max_hits=max_hits,
                 seen=seen, pit_id=pit_id, pit_keep_alive=pit_keep_alive,
+                track_total=track_total,
             )
         finally:
             if pit_id:
@@ -418,6 +724,7 @@ class OpenSearchClient:
         sort: list[dict[str, Any]], source_fields: Sequence[str] | None,
         page_size: int, max_hits: int, seen: set[str],
         pit_id: str | None, pit_keep_alive: str,
+        track_total: bool | int = False,
     ) -> None:
         cursor: list[Any] | None = None
         while len(result.hits) < max_hits:
@@ -426,8 +733,10 @@ class OpenSearchClient:
                 "query": query,
                 "sort": sort,
                 # Exact totals over billions of documents cost more than the
-                # answer is worth; the cap is what the reader needs to know.
-                "track_total_hits": False,
+                # answer is worth, so the caller asks for one or does without.
+                # Without, `coverage.matched` is None — "not counted", which
+                # `matched_value()` reports as an absence rather than as 0.
+                "track_total_hits": track_total,
             }
             if source_fields:
                 body["_source"] = list(source_fields)
@@ -451,6 +760,19 @@ class OpenSearchClient:
             for failure in failures:
                 if failure not in result.node_failures:
                     result.node_failures.append(failure)
+
+            # The total, from the first page that reports one. Read once and
+            # not overwritten: with a PIT every page reports the same number,
+            # and without one a later page's total would silently replace the
+            # one the caller's hits were actually drawn from.
+            if track_total and result.total_available is None:
+                reported = (payload.get("hits") or {}).get("total")
+                if isinstance(reported, dict):
+                    if isinstance(reported.get("value"), int):
+                        result.total_available = reported["value"]
+                        result.total_relation = str(reported.get("relation") or "eq")
+                elif isinstance(reported, int):
+                    result.total_available = reported
 
             hits = ((payload.get("hits") or {}).get("hits")) or []
             if not hits:

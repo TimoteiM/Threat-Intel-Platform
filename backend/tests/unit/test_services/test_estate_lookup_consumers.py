@@ -21,6 +21,11 @@ and a note — the lesson from the seam list the same morning.
 from __future__ import annotations
 
 import pathlib
+import re
+
+#: A *call* to the client's two read methods, not a prose mention of one.
+_SEARCH_ALL_CALL = re.compile(r"\bsearch_all\s*\(")
+_COUNT_CALL = re.compile(r"\.count\s*\(")
 
 API_DIR = pathlib.Path(__file__).resolve().parents[3] / "app" / "api"
 BACKLOG_ITEM = "backlog 18"
@@ -102,14 +107,68 @@ def test_the_worker_is_still_the_only_route_to_the_log_search():
     producer, `alert_log_context_service` writing a row per analysed alert.
     A second `search_all` caller with a different rhythm would make that
     interval a measurement of something else.
+
+    **The predicate is a call, not a mention**, and that distinction cost a
+    false positive on 2026-12-17: `opensearch_query_shaping` documents the
+    bounds `search_all` owns, in its docstrings, and imports nothing from the
+    client. A grep for the bare word reported it as a caller. A guard that
+    cannot tell a reference from a call fires on documentation, and a guard
+    that fires on documentation gets relaxed rather than read.
+
+    The expected list is this check's own positive control: were the pattern
+    tightened until it matched nothing, `callers` would be empty and the
+    assertion would fail rather than pass vacuously.
     """
     root = pathlib.Path(__file__).resolve().parents[3] / "app"
-    callers = sorted(
-        str(f.relative_to(root)) for f in root.rglob("*.py")
-        if "search_all" in f.read_text() and f.name != "opensearch_client.py"
-    )
+    sources = {
+        str(f.relative_to(root)): f.read_text()
+        for f in root.rglob("*.py") if f.name != "opensearch_client.py"
+    }
+
+    callers = sorted(p for p, text in sources.items() if _SEARCH_ALL_CALL.search(text))
     assert callers == ["services/alert_log_context_service.py"], (
         f"search_all now has callers beyond the log-context service: "
         f"{callers}. Check whether any of them runs in the api process; if "
         f"so the superset argument in {BACKLOG_ITEM} has expired."
+    )
+
+    # `count()` (backlog 55 step 1) is the SECOND route to the same index, and
+    # it raises the same question this test exists to ask: a caller with its
+    # own rhythm makes the 6h interval a measurement of something else. It was
+    # added without a caller, so this starts empty and bites when one appears
+    # — which is the point, since a guard watching only `search_all` would
+    # have let a whole second read path in without a word.
+    #
+    # Scoped to files that hold a client: `.count(` on its own is SQLAlchemy's
+    # `func.count()` in thirty places and would make this unreadable.
+    counters = sorted(
+        p for p, text in sources.items()
+        if _COUNT_CALL.search(text)
+        and ("opensearch_client" in text or "safe_client" in text)
+    )
+    assert counters == ["services/prevalence_service.py"], (
+        f"OpenSearchClient.count() now has callers beyond the prevalence "
+        f"helper: {counters}. It reads the same indices as search_all, so the "
+        f"enrichment direction's 6h expectation and collector_output warrant "
+        f"in {BACKLOG_ITEM} are sized against more than one producer. "
+        f"Re-derive them, or give the new path its own direction."
+    )
+
+    # **A read path with no caller has no rhythm**, which is the only reason
+    # `prevalence_service` is tolerated in the list above: it was built as a
+    # capability (backlog 55 step 2) and nothing invokes it, so it produces no
+    # rows and cannot be what the 6h interval is measuring. The moment
+    # something calls it that stops being true — so the condition is guarded
+    # here rather than left as a sentence in a docstring.
+    invoked_by = sorted(
+        p for p, text in sources.items()
+        if p != "services/prevalence_service.py"      # it defines the name
+        and ("prevalence_service" in text or "host_prevalence" in text)
+    )
+    assert invoked_by == [], (
+        f"prevalence_service now has callers: {invoked_by}. It reads the same "
+        f"indices as the log context on a different rhythm, so the enrichment "
+        f"direction's 6h expectation and collector_output warrant in "
+        f"{BACKLOG_ITEM} are now sized against two producers. Re-derive the "
+        f"interval, or give prevalence its own direction in the spec."
     )
