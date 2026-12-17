@@ -215,6 +215,15 @@ celery_app.autodiscover_tasks([
     # real-time alert would keep the logs it managed to grab in the first
     # second and silently never get the rest.
     "app.tasks.alert_log_followup_task",
+    # The gathering stage, triggered per alert by an analyst. Unregistered it
+    # would leave the button spinning on `queued` for ever — and this one is
+    # worse than most, because the person who pressed it is watching a
+    # progress line that would simply never advance.
+    #
+    # `test_every_task_module_is_autodiscovered` caught this omission before
+    # it shipped, which is the first time this list has been fixed by the
+    # guard rather than by an incident.
+    "app.tasks.deep_investigation_task",
     # Sixth entry worth a note, and this one watches the failure the list
     # itself keeps causing. An unregistered task and a worker running code
     # that predates a migration produce the identical symptom — alerts sitting

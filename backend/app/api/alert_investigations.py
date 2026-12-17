@@ -1751,6 +1751,99 @@ async def get_run_log_context(
     return await run_in_threadpool(_read)
 
 
+@router.post("/{run_id}/deep-investigation")
+async def start_deep_investigation(
+    run_id: uuid.UUID,
+    db: DBSession,
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Gather estate context for this alert, recording every query asked.
+
+    On demand rather than on ingest: the stage costs several SIEM queries and
+    a model call per alert, and this deployment holds 27,468 runs for one
+    client. The analyst looking at an alert is the one who knows it is worth
+    the spend.
+
+    Idempotent while it is running — a second press returns the state of the
+    first rather than queueing a second pass over the same window.
+    """
+    from app.tasks.deep_investigation_task import (
+        QUEUED, RUNNING, FIELD, run_deep_investigation_task, state_of,
+    )
+
+    run = await db.get(AlertBodyInvestigationRun, run_id)
+    if run is None:
+        raise HTTPException(404, "Alert investigation not found")
+    tenant_scope.assert_can_read(_scope(request), run.tenant_id)
+
+    state = state_of(run)
+    if state.get("status") in (QUEUED, RUNNING):
+        return {"run_id": str(run_id), "already_running": True, **state}
+
+    result = dict(run.result_json or {})
+    result[FIELD] = {
+        "status": QUEUED,
+        "step": "queued",
+        "queries": [],
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+    }
+    run.result_json = result
+    await db.commit()
+
+    run_deep_investigation_task.delay(str(run_id))
+    return {
+        "run_id": str(run_id),
+        "already_running": False,
+        "status": QUEUED,
+        "step": "queued",
+        "queries": [],
+    }
+
+
+@router.get("/{run_id}/deep-investigation")
+async def get_deep_investigation(
+    run_id: uuid.UUID,
+    db: DBSession,
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """Where the gathering has got to, and every query it has asked.
+
+    Deliberately small and safe to poll: the queries carry counts and reasons,
+    never the events themselves, so this does not grow with the size of the
+    window being read.
+
+    `started` is explicit rather than left for the caller to infer from a
+    missing key — "never run for this alert" and "running, nothing finished
+    yet" are different states and both return an empty query list.
+    """
+    from app.tasks.deep_investigation_task import COMPLETED, FAILED, state_of
+
+    run = await db.get(AlertBodyInvestigationRun, run_id)
+    if run is None:
+        raise HTTPException(404, "Alert investigation not found")
+    tenant_scope.assert_can_read(_scope(request), run.tenant_id)
+
+    state = state_of(run)
+    status = state.get("status")
+    return {
+        "run_id": str(run_id),
+        "started": bool(state),
+        "status": status,
+        "finished": status in (COMPLETED, FAILED),
+        "step": state.get("step"),
+        "summary": state.get("summary"),
+        "error": state.get("error"),
+        "queries": state.get("queries") or [],
+        "absences": state.get("absences") or [],
+        "selectors": (state.get("record") or {}).get("selectors") or {},
+        "event_class": (state.get("record") or {}).get("event_class"),
+        "notes": (state.get("record") or {}).get("notes") or [],
+        "skipped": (state.get("record") or {}).get("skipped") or [],
+        "requested_at": state.get("requested_at"),
+        "completed_at": state.get("completed_at"),
+    }
+
+
 @router.get("/{run_id}/analysis-status")
 async def get_analysis_status(
     run_id: uuid.UUID,

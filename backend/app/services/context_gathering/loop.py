@@ -501,6 +501,7 @@ def gather(
     budget: Budget | None = None,
     agent: Callable[..., Sequence[Any]] | None = None,
     db: Any = None,
+    progress: Callable[[str, Any], None] | None = None,
 ) -> GatheringRecord:
     """Run the stage for one alert and return the record.
 
@@ -511,8 +512,25 @@ def gather(
     `db` is optional: with one, the token map is purged on completion through
     `purge_investigation`; without one, the in-memory boundary dies with the
     call and there is nothing to purge.
+
+    `progress` is called as `(phase, outcome)` — `outcome` is the
+    `QueryOutcome` just finished, or None at a phase boundary. It exists
+    because this stage takes tens of seconds against a real cluster and a
+    caller watching it needs to say which query is running, not just that
+    something is. **A raising callback must never fail the gathering**, so it
+    is called defensively: the record is the product, progress is a view of
+    it, and a broken view cannot be allowed to destroy the thing it views.
     """
     from app.services.context_gathering.agent import default_agent
+
+    def _progress(phase: str, outcome: Any = None) -> None:
+        if progress is None:
+            return
+        try:
+            progress(phase, outcome)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[gathering] progress callback failed: %s",
+                           type(exc).__name__)
 
     budget = budget or Budget()
     boundary = boundary or tb.in_memory(
@@ -544,8 +562,10 @@ def gather(
             f"template set"
         )
 
+    _progress("playbook", None)
     for template in templates:
         arguments = {s: token_selectors[s] for s in template.selectors}
+        _progress(f"playbook:{template.name}", None)
         outcome = _run_one(
             boundary=boundary, registry=registry, template=template,
             token_arguments=arguments, origin="playbook", budget=budget,
@@ -554,6 +574,7 @@ def gather(
             break
         record.outcomes.append(outcome)
         _keep(record, outcome)
+        _progress("outcome", outcome)
 
     # ── the one hop ──
     #
@@ -566,6 +587,7 @@ def gather(
         if reason:
             budget.stop_reason = reason
         else:
+            _progress("agent", None)
             selections = agent(
                 record=record,
                 selectors=token_selectors,
@@ -592,6 +614,7 @@ def gather(
                         f"which is not a pivotable template; refused"
                     )
                     continue
+                _progress(f"agent:{template.name}", None)
                 outcome = _run_one(
                     boundary=boundary, registry=registry, template=template,
                     token_arguments=selection.arguments, origin="agent",
@@ -602,6 +625,7 @@ def gather(
                 outcome.reason = outcome.reason or selection.because
                 record.outcomes.append(outcome)
                 _keep(record, outcome)
+                _progress("outcome", outcome)
 
     if not budget.stop_reason:
         budget.stop_reason = _enough(record, budget) or "nothing further to ask"

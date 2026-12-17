@@ -8,6 +8,7 @@ import ConsoleModule from "@/components/ui/ConsoleModule";
 import AnalystVerdictControl from "@/components/report/AnalystVerdictControl";
 import EndpointEventCard from "@/components/report/EndpointEventCard";
 import { AlertLogContext } from "@/components/report/AlertLogContext";
+import DeepInvestigationPanel from "@/components/report/DeepInvestigationPanel";
 import FalconHostPanel from "@/components/report/FalconHostPanel";
 import InvestigationChain from "@/components/report/InvestigationChain";
 import { AlertLogView } from "@/components/report/AlertLogView";
@@ -559,6 +560,18 @@ export default function AlertInvestigationDetailPage() {
           )}
         </ConsoleModule>
       )}
+
+      {/* The gathering stage. Placed above "what the sources found" because it
+          answers a different question: that section reports what the threat
+          feeds say about the indicators, this one reports what the client's
+          own estate says about the host and the account. */}
+      <ConsoleModule
+        title="Queries run against the estate"
+        description="A short series of questions asked of this client's log store about the host and the account this alert names — each one recorded with why it was asked and what answered. Run on demand, because it costs real queries."
+        tone="info"
+      >
+        <DeepInvestigationPanel runId={String(runId)} />
+      </ConsoleModule>
 
       {run.indicator_summary?.indicators?.length ? (
         <ConsoleModule

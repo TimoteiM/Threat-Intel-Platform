@@ -459,6 +459,63 @@ export function createAlertInvestigationForTenant(
   );
 }
 
+/** One query the gathering stage asked, as the record holds it. Counts and
+ *  reasons only — never the events, so this is safe to poll. */
+export interface GatheredQuery {
+  source: string;
+  source_kind: string;
+  template: string;
+  /** Why it was asked, in words. */
+  purpose: string;
+  arguments: Record<string, string>;
+  /** `playbook` (a fixed row for this event class) or `agent` (a follow-up). */
+  origin: string;
+  /** collected | empty | check_failed | skipped */
+  status: string;
+  events_returned: number;
+  events_kept: number;
+  reason?: string;
+  absence?: { kind?: string; reason?: string } | null;
+  answer?: Record<string, unknown> | null;
+}
+
+export interface DeepInvestigation {
+  run_id: string;
+  /** False means never triggered for this alert — different from "running
+   *  but nothing has finished", which also has an empty query list. */
+  started: boolean;
+  status?: string;
+  finished: boolean;
+  /** Where it is now, in words: "playbook query: host_logons". */
+  step?: string;
+  summary?: string;
+  error?: string | null;
+  queries: GatheredQuery[];
+  absences: Array<{ kind?: string; reason?: string }>;
+  selectors: Record<string, string>;
+  event_class?: string | null;
+  notes: string[];
+  skipped: Array<Record<string, string>>;
+  requested_at?: string;
+  completed_at?: string;
+}
+
+/** Gather estate context for this alert. On demand, because it costs several
+ *  SIEM queries and a model call. A second call while one is running returns
+ *  the state of the first. */
+export function startDeepInvestigation(runId: string) {
+  return request<DeepInvestigation & { already_running: boolean }>(
+    `/alert-investigations/${runId}/deep-investigation`,
+    { method: "POST" },
+  );
+}
+
+export function getDeepInvestigation(runId: string) {
+  return request<DeepInvestigation>(
+    `/alert-investigations/${runId}/deep-investigation`,
+  );
+}
+
 export function listAlertInvestigations(params?: {
   limit?: number;
   offset?: number;

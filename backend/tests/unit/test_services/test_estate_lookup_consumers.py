@@ -190,20 +190,32 @@ def test_the_worker_is_still_the_only_route_to_the_log_search():
         f"prevalence its own direction in the spec."
     )
 
-    # The second link: the gathering stage itself must still be dormant. When
-    # it is wired into `alert_body_task` — which is the point of the whole
-    # stage — prevalence starts running per alert and this warrant has to be
-    # re-derived. That is the moment to notice, and it is the only moment the
-    # notice is cheap.
+    # The second link: WHO reaches the gathering stage. It was dormant, and
+    # this assertion was `== []`; it fired on 2026-12-17 when the stage was
+    # wired to an analyst-triggered task, which is exactly the moment it
+    # existed for.
+    #
+    # **The 6h expectation stands, re-derived rather than inherited.** The
+    # warrant rests on `alert_log_context` rows, one per analysed alert, and
+    # that producer is unchanged. The gathering stage is a second producer of
+    # the same evidence, but it is triggered by a person opening an alert, so
+    # it has no rhythm at all — some days none, some days twenty. A sporadic
+    # producer cannot be counted toward a *minimum* interval: it can only make
+    # silence less likely, never more, so it cannot loosen the threshold and
+    # must not be allowed to prop it up either. If this stage is ever made
+    # automatic per ingest it becomes a steady second producer and the
+    # expectation genuinely does need re-deriving — which is why this asserts
+    # the exact caller set rather than merely allowing any caller through.
     gathering_callers = sorted(
         p for p, text in sources.items()
         if not p.startswith("services/context_gathering/")
         and _USES_GATHERING.search(text)
     )
-    assert gathering_callers == [], (
-        f"the gathering stage is now reachable from {gathering_callers}. It "
-        f"queries the log store per alert through SiemSource, and its "
-        f"prevalence templates query it three more times, so the enrichment "
-        f"direction in {BACKLOG_ITEM} now has a second producer with its own "
-        f"rhythm. Re-derive the 6h expectation before this ships."
+    assert gathering_callers == ["tasks/deep_investigation_task.py"], (
+        f"the gathering stage is reachable from {gathering_callers}, which is "
+        f"not the on-demand task alone. It queries the log store through "
+        f"SiemSource, and its prevalence templates query it three more times, "
+        f"so a caller on the ingest path gives the enrichment direction in "
+        f"{BACKLOG_ITEM} a second producer with its own rhythm. Re-derive the "
+        f"6h expectation before that ships."
     )
