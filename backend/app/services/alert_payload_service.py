@@ -106,6 +106,69 @@ def normalize_alert_payload(payload: Any) -> dict[str, Any]:
     }
 
 
+# A pasted document larger than this is not rescued. The parse itself is
+# cheap, but `_flatten` walks every node, and an alert body is capped well
+# below this already — the bound is here so a hostile paste cannot turn one
+# request into a long walk.
+MAX_PASTED_DOCUMENT_CHARS = 1_000_000
+
+
+def document_in_text(alert_body: Any) -> dict[str, Any] | None:
+    """A sender's alert document pasted as text, normalised — or None.
+
+    **The route decides the shape, and the UI has only one.** Posting the
+    document as the request body goes through `normalize_alert_payload` and
+    yields a readable header plus the raw event; pasting the identical
+    document into the alert-body box sends it as a `alert_body` string in our
+    own schema, which was stored verbatim and never normalised. The extractor
+    then read it as log text.
+
+    That is not a cosmetic difference. On the Winlogon alert of 2026-12-17 the
+    two paths gave:
+
+        pasted as text  7 fields, host `ASIEM-VICTIM.APPSEC.COM,`,
+                        account `APPSEC\\user1}`
+        normalised     10 fields, host `ASIEM-VICTIM`, account
+                        `APPSEC\\user1`, agent id 1793, ip 192.168.21.19
+
+    The trailing `,` and `}` come from `_source`, the whole document repeated
+    as a Java `toString` — `computer=ASIEM-VICTIM.APPSEC.COM, provider=...`,
+    where `, ` separates fields and `}` closes a group. `_KV` terminates on
+    neither, and it is tried before the JSON form, so the corrupt reading won
+    over the clean `"computer": "..."` two lines above it. Those selectors
+    went to OpenSearch and matched nothing: the log window came back `empty`,
+    "No logs matched this device or account in the window", and the analysis
+    ran on the alert body alone.
+
+    `_source` is already declared noise for the document path. This gives the
+    pasted path the same treatment rather than teaching `_KV` about a
+    rendering it was never meant to read.
+
+    Returns None for anything that is not a JSON object shaped like somebody's
+    alert — which is almost every body, since most are plain text.
+    """
+    text = str(alert_body or "").strip()
+    # Cheap gates first: the overwhelming majority of bodies are plain text
+    # and must not pay for a parse attempt.
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    if len(text) > MAX_PASTED_DOCUMENT_CHARS:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not looks_like_siem_alert(parsed):
+        return None
+    rescued = normalize_alert_payload(parsed)
+    # A document we cannot read an alert out of is left as it was. Returning
+    # an empty body here would discard the paste entirely, which is worse
+    # than storing text nobody normalised.
+    if not (rescued.get("alert_body") or "").strip():
+        return None
+    return rescued
+
+
 def looks_like_siem_alert(payload: Any) -> bool:
     """True when this is somebody's alert document rather than our own request."""
     if not isinstance(payload, dict):

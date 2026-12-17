@@ -65,7 +65,11 @@ from app.services.alert_ingest_service import (
 )
 from app.services.exclusion_service import apply_to_indicators, load_matcher
 from app.services.alert_ioc_extraction_service import extract_alert_indicators
-from app.services.alert_payload_service import looks_like_siem_alert, normalize_alert_payload
+from app.services.alert_payload_service import (
+    document_in_text,
+    looks_like_siem_alert,
+    normalize_alert_payload,
+)
 from app.services.alert_report_export_service import build_documents, investigation_ids_in
 from app.services.alert_correlation_service import case_for_run
 from app.services.alert_field_service import (
@@ -809,6 +813,30 @@ async def _create_alert_run(
     """
     settings = get_settings()
     alert_body = _validated_alert_body(request.alert_body)
+
+    # Here, and not in the four routes above, because every one of them funnels
+    # through this function — a rescue placed per-route is a list to keep, and
+    # the route that gets forgotten is the one an analyst actually uses. It
+    # runs before the body is hashed, so re-pasting the same document still
+    # deduplicates onto the same run.
+    rescued = document_in_text(alert_body)
+    if rescued is not None:
+        alert_body = rescued["alert_body"]
+        request.alert_body = alert_body
+        # Only what the sender did not state. An explicit title or external
+        # ref is a decision; the document's own values are a fallback.
+        for attribute, key in (
+            ("title", "title"),
+            ("external_ref", "external_ref"),
+            ("detection_rule_id", "detection_rule_id"),
+            ("detection_rule_name", "detection_rule_name"),
+        ):
+            if not (getattr(request, attribute, None) or "") and rescued.get(key):
+                setattr(request, attribute, rescued[key])
+        logger.info(
+            "Alert body was a pasted %s document; normalised before extraction",
+            "SIEM",
+        )
 
     try:
         callback_url = validate_callback_url(request.callback_url)

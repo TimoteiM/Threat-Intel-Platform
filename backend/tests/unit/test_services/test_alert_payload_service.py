@@ -6,6 +6,7 @@ Sysmon text in `data.win.system.message`, and a `_source` field that repeats the
 entire document.
 """
 
+import json
 import os
 
 import pytest
@@ -182,3 +183,94 @@ def test_the_pasted_sysmon_alert_keeps_the_tool_it_names():
     assert "map.exe" not in body.split("\n")
     # Both places the path appears — the image and the command line.
     assert body.count("Nmap\\nmap.exe") == 2
+
+
+# ─── A document pasted into the alert-body box ───
+#
+# The UI has one input, and it sends whatever is in it as an `alert_body`
+# string in our own schema — so the document path never ran for a paste. On
+# the Winlogon alert of 2026-12-17 that cost the run its log context: the
+# selectors read `ASIEM-VICTIM.APPSEC.COM,` and `APPSEC\user1}`, both with
+# punctuation from the `_source` blob, and OpenSearch matched nothing.
+
+
+def test_a_pasted_document_is_recognised_and_normalised():
+    body = json.dumps(WAZUH_ALERT)
+    rescued = svc.document_in_text(body)
+
+    assert rescued is not None
+    assert "Rule: 110145" in rescued["alert_body"]
+    assert rescued["title"] == "EXP-D0MY264 - Possible Remote Lateral Movement Activity"
+    assert rescued["external_ref"] == "fWMtzZ8BGK5kUh3TKZB2"
+    assert rescued["detection_rule_id"] == "110145"
+
+
+def test_the_source_blob_no_longer_reaches_the_extractor():
+    """The specific defect: `_source` is the whole document repeated as a
+    Java `toString`, and `_KV` terminates on neither `, ` nor `}`.
+
+    Normalising drops it, which is why the selectors come out clean.
+    """
+    from app.services.alert_field_service import entity_of, extract_alert_fields
+
+    document = {
+        **WAZUH_ALERT,
+        "_source": (
+            "{input={type=log}, agent={ip=192.168.21.19, "
+            "name=ASIEM-VICTIM, id=1793}, data={win={eventdata={"
+            "user=APPSEC\\user1}}}, "
+            "computer=ASIEM-VICTIM.APPSEC.COM, provider=Microsoft-Windows-Sysmon}"
+        ),
+        "data.win.system.computer": "ASIEM-VICTIM.APPSEC.COM",
+        "agent.name": "ASIEM-VICTIM",
+        "agent.id": "1793",
+    }
+    raw = json.dumps(document)
+
+    # The dangerous direction: as pasted text, the punctuation comes through.
+    before = extract_alert_fields(raw)
+    host_before, user_before = entity_of(before)
+    assert host_before is not None and host_before.endswith(","), (
+        "if this no longer ends in a comma the defect has moved and the test "
+        "below is no longer measuring the fix"
+    )
+
+    # And rescued, it does not.
+    rescued = svc.document_in_text(raw)
+    after = extract_alert_fields(rescued["alert_body"])
+    host_after, user_after = entity_of(after)
+
+    assert host_after == "ASIEM-VICTIM"
+    assert not host_after.endswith(",")
+    assert user_after is None or not user_after.endswith("}")
+    assert "_source" not in rescued["alert_body"]
+
+
+def test_a_plain_text_alert_is_left_completely_alone():
+    """The control, and the common case: almost every body is plain text and
+    must not be touched, parsed, or reshaped."""
+    assert svc.document_in_text("[ALERT] Suspicious outbound connection\nhost: WKS-1") is None
+    assert svc.document_in_text("") is None
+    assert svc.document_in_text(None) is None
+
+
+def test_text_that_merely_looks_like_json_is_not_rescued():
+    """Brace-wrapped text that is not a document stays as it is, rather than
+    being discarded by a failed parse."""
+    assert svc.document_in_text("{not json at all") is None
+    assert svc.document_in_text("{}") is None
+    # Valid JSON, but our own request shape — not somebody's alert.
+    assert svc.document_in_text(json.dumps({"alert_body": "text"})) is None
+    # Valid JSON, but a list.
+    assert svc.document_in_text(json.dumps([1, 2, 3])) is None
+
+
+def test_a_document_with_no_readable_alert_is_left_as_pasted():
+    """Returning an empty body here would discard the analyst's paste, which
+    is worse than storing text nobody normalised."""
+    assert svc.document_in_text(json.dumps({"unrelated": {"nested": None}})) is None
+
+
+def test_an_oversized_paste_is_not_walked():
+    big = "{" + '"k":"' + ("x" * (svc.MAX_PASTED_DOCUMENT_CHARS + 10)) + '"}'
+    assert svc.document_in_text(big) is None
