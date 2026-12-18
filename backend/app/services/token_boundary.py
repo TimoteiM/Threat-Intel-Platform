@@ -58,7 +58,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from app.services import log_secret_sanitizer as secrets
 from app.services.assistant_sanitizer_service import sanitize_entries
@@ -105,6 +105,57 @@ TOKEN_LIKE_RE = re.compile(r"\[[A-Za-z][A-Za-z0-9_]{0,63}\]")
 
 #: What `assistant_sanitizer_service` emits before this module rescopes it.
 BARE_TOKEN_RE = re.compile(r"\[(?P<prefix>[A-Z]+)_(?P<index>\d+)\]")
+
+#: Every prefix this boundary and the sanitizer can mint.
+#:
+#: A registry, and therefore the thing this codebase keeps warning about — so
+#: `test_every_minted_prefix_is_listed` mints one of each class and fails if a
+#: new one appears here without being listed. It is used only by the DISPLAY
+#: side (`WRITTEN_TOKEN_RE` below), never to decide what gets tokenised, so an
+#: unlisted prefix degrades to "shown as written", not to a leaked identifier.
+KNOWN_PREFIXES = ("HOST", "ACCOUNT", "EMAIL", "IP", "SID")
+
+#: A token **as a model wrote it back**, which is not always as we minted it.
+#:
+#: `TOKEN_RE` is the grammar we issue and the only one a QUERY may carry. This
+#: one is for prose coming back from a model, where three deviations are
+#: measured facts rather than possibilities:
+#:
+#: 1. **the closing bracket is missing** — 16 occurrences across 7 of the most
+#:    recent 2,000 runs, and in every one the mangled token is byte-identical
+#:    in `report_markdown_model_safe`, so the model dropped it and no code of
+#:    ours did;
+#: 2. **the brackets are markdown-escaped** (`\[HOST_…\]`), which the restore
+#:    already handled by hand;
+#: 3. **the token is unscoped** — `[HOST_1]`, the shape the sanitizer emits
+#:    before rescoping, which a model echoes when one reaches its context.
+#:
+#: The fingerprint is optional here for case 3 ALONE. That does not make an
+#: unscoped token resolvable — `restore_written` still refuses to substitute a
+#: value for one, for the cross-tenant reason `detokenize_query` gives. It
+#: makes it *visible*, so it can be replaced with a label instead of being
+#: printed to an analyst as `[HOST_1]`.
+#:
+#: Matching this loosely is safe only because every consumer either looks the
+#: result up in a map or replaces it with a label. Nothing here grants a
+#: substitution that `TOKEN_RE` would not.
+#: The leading `(?:(?<!\\)\\)?` is the markdown escape of case 2, and the
+#: lookbehind sits INSIDE the optional group for a reason the corpus identity
+#: test found twice. A UNC path is the other thing a backslash before a token
+#: means: `\\\\[HOST_…_1]\\finance` is `\\\\SERVER\\finance` tokenised.
+#:
+#: With a plain `\\?` the escape branch eats the second slash of the `\\\\`
+#: and the round trip returns `\\SERVER\\finance`, a path that does not
+#: resolve. With the lookbehind in front of the whole thing it fails at every
+#: position — including at the `[` itself, whose preceding character is a
+#: backslash — and the token stops being matched at all. Inside the optional
+#: group it is only consulted when the regex actually tries to consume a
+#: backslash, which is the only case it is about.
+WRITTEN_TOKEN_RE = re.compile(
+    r"(?:(?<!\\)\\)?\[(?P<prefix>%s)_(?:(?P<fingerprint>[0-9a-f]{%d})_)?(?P<index>\d+)(?P<close>\\?\])?"
+    % ("|".join(KNOWN_PREFIXES), FINGERPRINT_CHARS),
+    re.IGNORECASE,
+)
 
 #: One-way by construction — see `log_secret_sanitizer`. Never resolvable.
 SECRET_RE = re.compile(r"<SECRET:[A-Za-z0-9_]+:[0-9a-f]+>")
@@ -780,13 +831,114 @@ class TokenBoundary:
         raising, because a narrative with `[HOST_9]` in it is a visible defect
         a reader can report, while a refused report is no report at all. A
         query has the opposite trade: it runs, silently, against a literal.
+
+        Forgiving in a second way since the corpus pass above: the model's own
+        mangling of a token it was given back. See `restore_written`.
         """
-        out = str(text or "")
-        for token, value in sorted(
-            self._state.token_map.items(), key=lambda kv: len(kv[0]), reverse=True
-        ):
-            out = out.replace(token, value)
-        return out
+        return restore_written(str(text or ""), self._state.token_map).text
+
+
+def canonical_token(token: str) -> str:
+    """One spelling for one token: prefix upper, fingerprint lower.
+
+    A map is keyed by the token as it was minted, and a model writes it back
+    in whatever case it likes. Upper-casing the whole string was the obvious
+    thing and the wrong one — it upper-cases the hex fingerprint too, so
+    `[HOST_aebb…_16]` and `[HOST_AEBB…_16]` stopped being the same key and
+    every lookup missed. Anything that does not parse is returned unchanged.
+    """
+    match = WRITTEN_TOKEN_RE.fullmatch(token.strip())
+    if not match:
+        return token
+    fingerprint = (match.group("fingerprint") or "").lower()
+    scope = f"{fingerprint}_" if fingerprint else ""
+    return f"[{match.group('prefix').upper()}_{scope}{match.group('index')}]"
+
+
+@dataclass(frozen=True)
+class Restored:
+    """Prose with its tokens resolved, and what could not be resolved.
+
+    The count is part of the return rather than something a caller recomputes,
+    because the failure this type exists for was invisible for exactly as long
+    as nothing counted it: a token left standing in a report reached analysts'
+    screens and no field anywhere recorded that it had.
+    """
+
+    text: str
+    #: Tokens replaced with the value this map holds for them.
+    substituted: int
+    #: Tokens as the model wrote them that no value could be found for, each
+    #: once, in the order they appear. An unscoped token is always here: it is
+    #: made readable, never resolved.
+    unresolved: tuple[str, ...] = ()
+
+
+def restore_written(
+    text: str,
+    token_map: Mapping[str, str],
+    *,
+    label_for: Callable[[str], str] | None = None,
+) -> Restored:
+    """Values back into prose, forgiving of how a model writes a token.
+
+    One pass over `WRITTEN_TOKEN_RE`, so the three deviations that grammar
+    documents are handled in one place instead of in each consumer. Before
+    this existed, three consumers in `assistant_service` matched the *bare*
+    grammar only — `\\[[A-Z]+_\\d+\\]` — while production has minted scoped
+    tokens since the fingerprint was added. Every one of them was a no-op on
+    real output: the leakage scrub never fired, the unresolved-token label
+    never fired, and the Resolved Identifiers table was always empty.
+
+    `label_for` turns an unresolvable token into readable prose ("the affected
+    host"). Without it the token is left standing, which is right for a caller
+    that wants to see the defect rather than hide it.
+
+    **A token is resolved only against the map it is given, scoped or not.**
+    An unscoped `[HOST_1]` is textually identical across investigations, so it
+    is resolvable only because the caller passes the map of the one session
+    that minted it — which is what `AssistantService` does, and why the
+    sanitizer's own bare tokens still come back as values. A boundary's map
+    holds no bare keys, so the same call leaves them standing there. Nothing
+    here reaches for a map other than the one in the argument; that refusal
+    lives in `detokenize_query`, where a query could carry a foreign token.
+    """
+    out: list[str] = []
+    last = 0
+    substituted = 0
+    unresolved: list[str] = []
+    canonical = {canonical_token(key): value for key, value in token_map.items()}
+
+    for match in WRITTEN_TOKEN_RE.finditer(str(text or "")):
+        prefix = match.group("prefix").upper()
+        fingerprint = (match.group("fingerprint") or "").lower()
+        digits = match.group("index")
+
+        # The whole digit run, and only the whole run. Without a closing
+        # bracket the digits are strictly ambiguous — `[HOST_ab…_17` is index
+        # 17, or index 1 followed by a literal "7" — and trying shorter
+        # indexes to find one the map holds turns `EXPDC001` plus a stray "7"
+        # into `EXPDC0017`, which reads as a hostname and is not one.
+        # Inventing a plausible identifier is worse than printing a label, so
+        # an index this map never issued stays unresolved either way.
+        scope = f"{fingerprint}_" if fingerprint else ""
+        value = canonical.get(f"[{prefix}_{scope}{digits}]")
+
+        out.append(text[last:match.start()])
+        if value is not None:
+            out.append(value)
+            substituted += 1
+        else:
+            written = match.group(0)
+            if written not in unresolved:
+                unresolved.append(written)
+            out.append(label_for(prefix) if label_for else written)
+        last = match.end()
+
+    out.append(text[last:])
+    return Restored(
+        text="".join(out), substituted=substituted, unresolved=tuple(unresolved)
+    )
 
 
 class BoundaryUnavailable(RuntimeError):

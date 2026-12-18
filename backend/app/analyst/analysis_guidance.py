@@ -300,6 +300,39 @@ WRITING_STYLE_SOC_RESOLUTION = _join(
     DROP_LOW_VALUE_DETAIL,
 )
 
+DETAIL_IN_A_SECTIONED_REPORT = """
+Leave out detail that does not change the verdict, with two exceptions this
+report format creates:
+
+- A chronology section is built from timestamps, so copy the times it needs
+  exactly. Outside that section, still avoid exact per-process timestamps.
+- An indicators section is where a full hash value belongs. Outside it, say a
+  hash exists and whether it is clean or dirty.
+
+Still leave out: translated source and destination IPs, 0.0.0.0 placeholders,
+firewall-origin addresses and NAT artefacts, and repeated near-identical event
+records beyond the count and time span that stand for them.
+
+Name the processes the verdict rests on, with their paths and command lines,
+and their lineage where a record establishes it. Reduce the rest to a category
+— "a cluster of standard Windows startup and service-initialisation processes"
+— rather than enumerating them. The limit is relevance, not a count.
+"""
+
+# The detailed alert report is sectioned, with a chronology and an indicators
+# table, so two of the concise rules are wrong for it rather than merely
+# unnecessary: PROCESS_SUMMARIZATION caps naming at about three processes, and
+# DROP_LOW_VALUE_DETAIL drops the exact timestamps the chronology is made of.
+# DETAIL_IN_A_SECTIONED_REPORT carries both rules with the two carve-outs the
+# format needs — written as one block rather than as edits to those two, so
+# the concise path cannot inherit a loosening it never asked for.
+WRITING_STYLE_DETAILED_REPORT = _join(
+    INTERNAL_IP_COLLAPSE,
+    PUBLIC_IP_IDENTITY_CARD,
+    OUTCOME_OVER_REPUTATION,
+    DETAIL_IN_A_SECTIONED_REPORT,
+)
+
 # Correlation writes a multi-section incident report with its own Timeline and
 # Indicators of Compromise, so the length-and-closing rules — built around a
 # two-to-four-sentence resolution that ends on a disposition line — would fight

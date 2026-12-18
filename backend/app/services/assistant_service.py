@@ -23,6 +23,7 @@ from app.services.assistant_prompt_service import (
     build_incident_correlation_prompt,
 )
 from app.services.assistant_sanitizer_service import sanitize_entries
+from app.services import token_boundary
 from app.services.token_boundary import protect_outbound
 from app.services.ai_cost_service import record_from_response
 
@@ -369,6 +370,20 @@ class AssistantService:
             ]
             raw_entries = [entry.raw_text for entry in assistant_session.entries]
 
+            # One purpose, read twice: it chooses the model and it chooses how
+            # much report to write. Derived once here rather than at each call
+            # so the two cannot disagree — a run billed as the manual job and
+            # written as the automatic one would be very hard to notice.
+            #
+            # The mode is the fallback, not the answer: correlation is
+            # knowable here, but "ingested" versus "an analyst asked for this"
+            # is not, so the caller states it.
+            effective_purpose = purpose or (
+                "incident_correlation"
+                if assistant_session.mode == "incident_correlation"
+                else "alert_analysis_manual"
+            )
+
             if assistant_session.mode == "incident_correlation":
                 system, user_text = build_incident_correlation_prompt(
                     title=assistant_session.title,
@@ -382,20 +397,14 @@ class AssistantService:
                     sanitized_entries=sanitized_entries,
                     raw_entries=raw_entries,
                     token_map=merged_token_map,
+                    purpose=effective_purpose,
                 )
 
             report_markdown = await self._call_with_fallback(
                 model=model,
                 system=system,
                 user_text=user_text,
-                # The mode is the fallback, not the answer: correlation is
-                # knowable here, but "ingested" versus "an analyst asked for
-                # this" is not, so the caller states it.
-                purpose=purpose or (
-                    "incident_correlation"
-                    if assistant_session.mode == "incident_correlation"
-                    else "alert_analysis_manual"
-                ),
+                purpose=effective_purpose,
             )
             # Strip AI-generated parenthetical expansions (e.g. "[IP_1] (10.0.0.1)")
             # before restoring tokens so the final report stays clean.
@@ -403,10 +412,26 @@ class AssistantService:
             # Restore any tokens Claude used inline, then append the full identifier
             # table so analysts always see every resolved value.
             restored = self._restore_tokens(cleaned, merged_token_map)
-            restored = self._replace_unresolved_tokens(restored, merged_token_map)
+            restored, unresolved = self._replace_unresolved_tokens(
+                restored, merged_token_map
+            )
             if assistant_session.mode == "alert_analysis":
                 restored = self._ensure_alert_key_observables(restored, raw_entries)
-            final_report = self._append_resolved_identifiers(restored, merged_token_map)
+            final_report = self._append_resolved_identifiers(
+                restored, merged_token_map, written_in=cleaned
+            )
+            # Recorded, so a token that reached a report is a number somebody
+            # can read rather than something only a screenshot reveals.
+            # `tokens_written` is the denominator: "2 unresolved" means
+            # nothing without how many the model used at all.
+            sanitization.summary["tokens_written"] = len(
+                {
+                    m.group(0)
+                    for m in token_boundary.WRITTEN_TOKEN_RE.finditer(cleaned)
+                }
+            )
+            sanitization.summary["tokens_unresolved"] = list(unresolved)
+            assistant_session.sanitization_summary_json = dict(sanitization.summary)
 
             assistant_session.result_json = {
                 "mode": assistant_session.mode,
@@ -426,9 +451,42 @@ class AssistantService:
             reloaded = await self._get_session(session_id)
             return reloaded or assistant_session
         except Exception as exc:
-            assistant_session.status = "failed"
-            assistant_session.error = str(exc)
-            await self.session.commit()
+            # **Roll back first, and keep the original reason.**
+            #
+            # Without the rollback this handler could not write: when the
+            # failure left the session's transaction already rolled back,
+            # `commit()` raised `PendingRollbackError` — and because that
+            # happens *inside* the handler, it replaces the exception being
+            # handled. The analyst was then told the analysis failed with
+            # "This Session's transaction has been rolled back due to a
+            # previous exception during flush. Original exception was: "
+            # (that last part empty), while the real reason — a provider
+            # timing out, or the Anthropic fallback rejecting our key — was
+            # never recorded anywhere.
+            #
+            # Measured on 2026-12-18: roughly two in five of the longer
+            # alert-body analyses, every one of them after ~82 seconds, which
+            # is the primary call running long and the fallback then failing.
+            # The sectioned report did not create this; it takes longer to
+            # generate and so hits the window far more often.
+            reason = f"{type(exc).__name__}: {exc}"
+            try:
+                # Best effort and separately guarded: a session that cannot
+                # roll back may still be perfectly able to write.
+                await self.session.rollback()
+            except Exception:
+                logger.debug("Could not roll back before recording the failure")
+            try:
+                assistant_session.status = "failed"
+                assistant_session.error = reason
+                await self.session.commit()
+            except Exception:
+                # Recording the failure must never replace it. The raise
+                # below is the one the caller needs.
+                logger.exception(
+                    "Could not record the failure of assistant session %s; "
+                    "the original error was: %s", session_id, reason
+                )
             raise
 
     async def create_from_investigation(self, investigation_id: UUID) -> AssistantSession:
@@ -569,28 +627,37 @@ class AssistantService:
         """Remove parenthetical values the AI adds after tokens despite instructions.
 
         e.g. "[ACCOUNT_1] (povgrp\\pom29)" → "[ACCOUNT_1]"
+
+        Matches through `WRITTEN_TOKEN_RE`, so it sees the scoped tokens
+        production actually mints. It previously matched `[A-Z]+_\\d+` alone
+        and so had been a no-op on every real report since the fingerprint was
+        added to the grammar.
         """
-        return re.sub(r"(\[[A-Z]+_\d+\])\s*\([^)]{1,200}\)", r"\1", text)
+        return re.sub(
+            r"(" + token_boundary.WRITTEN_TOKEN_RE.pattern + r")\s*\([^)]{1,200}\)",
+            r"\1",
+            text,
+            flags=re.IGNORECASE,
+        )
 
     def _restore_tokens(self, text: str, token_map: dict[str, str]) -> str:
-        restored = text
-        for token, original in sorted(token_map.items(), key=lambda item: len(item[0]), reverse=True):
-            restored = restored.replace(token, original)
-            escaped_token = token.replace("[", r"\[").replace("]", r"\]")
-            restored = restored.replace(escaped_token, original)
-            token_pattern = re.escape(token).replace(r"\[", r"\\?\[").replace(r"\]", r"\\?\]")
-            # A function replacement, not the string itself. re.sub treats a
-            # string replacement as a *template* and parses backslash escapes in
-            # it — and the values being restored here are hostnames, paths and
-            # accounts. "POVGRP\dom29" carries \d, which is not a valid
-            # replacement escape, so re.sub raised
-            # "bad escape \d at position 6" and the whole AI narrative was lost
-            # for any alert mentioning a DOMAIN\user account or a Windows path.
-            # A callable returns the value verbatim and cannot be parsed at all.
-            restored = re.sub(token_pattern, lambda _match, value=original: value, restored, flags=re.IGNORECASE)
-        return restored
+        """Values back in, however the model wrote the token.
 
-    _INLINE_TOKEN_RE = re.compile(r"\\?\[(?P<prefix>[A-Z]+)_(?P<number>\d+)\\?\]", re.IGNORECASE)
+        The hand-rolled passes this replaces — a plain replace, a
+        markdown-escaped replace and a case-insensitive `re.sub` per token —
+        all required the token to be byte-exact apart from its brackets, and
+        all of them matched only tokens this map holds. `restore_written` is
+        the one implementation and is tolerant of the model dropping the
+        closing bracket, which is measured, not hypothetical.
+
+        The `re.sub` that used to live here carried a hard-won detail that the
+        shared function keeps structurally: a replacement value is never
+        parsed as a template. `POVGRP\\dom29` carries `\\d`, and as a template
+        that raised "bad escape \\d" and lost the whole narrative for any
+        alert naming a `DOMAIN\\user` account or a Windows path.
+        """
+        return token_boundary.restore_written(text, token_map).text
+
     _UNRESOLVED_TOKEN_LABELS: dict[str, str] = {
         "HOST": "the affected host",
         "ACCOUNT": "the affected account",
@@ -599,16 +666,25 @@ class AssistantService:
         "IP": "the affected IP address",
     }
 
-    def _replace_unresolved_tokens(self, text: str, token_map: dict[str, str]) -> str:
-        known_tokens = {token.upper() for token in token_map}
+    def _label_for_unresolved(self, prefix: str) -> str:
+        return self._UNRESOLVED_TOKEN_LABELS.get(
+            prefix.upper(), "the affected identifier"
+        )
 
-        def repl(match: re.Match[str]) -> str:
-            token = f"[{match.group('prefix').upper()}_{match.group('number')}]"
-            if token in known_tokens:
-                return match.group(0)
-            return self._UNRESOLVED_TOKEN_LABELS.get(match.group("prefix").upper(), "the affected identifier")
+    def _replace_unresolved_tokens(
+        self, text: str, token_map: dict[str, str]
+    ) -> tuple[str, tuple[str, ...]]:
+        """Readable prose in place of a token nothing can resolve.
 
-        return self._INLINE_TOKEN_RE.sub(repl, text)
+        Returns what it replaced as well as the text. A token reaching an
+        analyst's screen is a defect, and for as long as this returned only a
+        string there was no number anywhere that said it had happened — which
+        is why it took a screenshot to find.
+        """
+        restored = token_boundary.restore_written(
+            text, token_map, label_for=self._label_for_unresolved
+        )
+        return restored.text, restored.unresolved
 
     _TOKEN_CATEGORY: dict[str, str] = {
         "IP": "IP Address",
@@ -619,25 +695,52 @@ class AssistantService:
     }
     _TOKEN_RE = re.compile(r"^\[([A-Z]+)_(\d+)\]$")
 
-    def _append_resolved_identifiers(self, report: str, token_map: dict[str, str]) -> str:
+    def _append_resolved_identifiers(
+        self, report: str, token_map: dict[str, str], *, written_in: str = ""
+    ) -> str:
+        """The identifier table, for the tokens this report actually used.
+
+        Two changes from the version that shipped, both of which had made this
+        dead or useless:
+
+        **It can see scoped tokens.** It matched `^\\[[A-Z]+_\\d+\\]$`, so once
+        the grammar gained a fingerprint every key failed the match and the
+        table was empty on every real report.
+
+        **It lists what the model wrote, not the whole map.** The map holds
+        every identifier in the evidence — 773 of them on the run that
+        prompted this — while a report cites a handful. Appending all of them
+        would bury the report under a table nobody reads, and `written_in` is
+        the pre-restoration text, which is precisely the set of tokens the
+        report refers to.
+        """
         if not token_map:
             return report
+        canonical = {
+            token_boundary.canonical_token(key): value
+            for key, value in token_map.items()
+        }
         rows: list[str] = []
-        for token in sorted(token_map.keys()):
-            m = self._TOKEN_RE.match(token)
-            if m:
-                category = self._TOKEN_CATEGORY.get(m.group(1), m.group(1).title())
-                value = token_map[token]
-                rows.append(f"| `{token}` | {category} | `{value}` |")
+        seen: set[str] = set()
+        for match in token_boundary.WRITTEN_TOKEN_RE.finditer(written_in or ""):
+            prefix = match.group("prefix").upper()
+            fingerprint = (match.group("fingerprint") or "").lower()
+            scope = f"{fingerprint}_" if fingerprint else ""
+            token = f"[{prefix}_{scope}{match.group('index')}]"
+            if token in seen or token not in canonical:
+                continue
+            seen.add(token)
+            category = self._TOKEN_CATEGORY.get(prefix, prefix.title())
+            rows.append(f"| `{token}` | {category} | `{canonical[token]}` |")
         if not rows:
             return report
         table = (
             "\n\n---\n\n## Resolved Identifiers\n\n"
             "Sensitive values were redacted before AI analysis. "
-            "The table below maps every redacted token to its original value:\n\n"
+            "The table below maps every token this report used to its original value:\n\n"
             "| Token | Category | Value |\n"
             "|-------|----------|-------|\n"
-            + "\n".join(rows)
+            + "\n".join(sorted(rows))
         )
         return report + table
 
@@ -680,14 +783,28 @@ class AssistantService:
         # Appending to the end of the report would land this sentence after the
         # disposition, so the resolution would no longer be the last thing an
         # analyst reads — and the observables belong with the narrative anyway.
+        #
+        # Matched as a LINE, with any markdown heading marks, not as the
+        # literal "\nresolution:". The detailed format writes the same two
+        # labels as headings — `## Resolution:` — and a literal search for the
+        # bare word found neither, fell through to the "soc resolution is
+        # present" branch, and appended this sentence after the disposition:
+        # the one placement the paragraph above forbids.
         folded = report.casefold()
-        marker = folded.rfind("\nresolution:")
+        marker = -1
+        for found in self._RESOLUTION_LINE_RE.finditer(report):
+            marker = found.start()
         if marker != -1:
             head, tail = report[:marker], report[marker:]
-            return head.rstrip() + " " + sentence + "\n" + tail
+            return head.rstrip() + " " + sentence + "\n\n" + tail
         if "soc resolution" not in folded:
             return f"SOC Resolution:\n\n{report.strip()} {sentence}".strip()
         return report.rstrip() + " " + sentence
+
+    #: The final disposition line, in either format: `Resolution:` on its own
+    #: line, with or without the heading marks the detailed format gives it.
+    #: Anchored to a line start so "SOC Resolution:" cannot match it.
+    _RESOLUTION_LINE_RE = re.compile(r"^#{0,6}[ \t]*resolution:[ \t]*$", re.I | re.M)
 
     @staticmethod
     def _join_natural_clauses(clauses: list[str]) -> str:

@@ -1852,7 +1852,13 @@ export interface AlertAIReport {
   title?: string;
   generated_at?: string | null;
   report_markdown?: string;
-  sanitization_summary?: Record<string, number>;
+  /**
+   * Counts from the sanitiser, plus two fields about the report coming back:
+   * `tokens_written` is how many placeholders the model used, and
+   * `tokens_unresolved` lists the ones no value could be found for. A token
+   * on an analyst's screen is a defect, so it is a list and not a count.
+   */
+  sanitization_summary?: Record<string, number | string[]>;
   started_at?: string;
   completed_at?: string;
   duration_ms?: number;
@@ -1863,11 +1869,29 @@ export interface AlertAIReport {
   log_selection?: {
     relevant_refs?: string[];
     sent_refs?: string[];
+    selected_refs?: string[];
     analyst_pinned?: string[];
     analyst_pinned_dropped?: string[];
     digest_tokens?: number;
+    /** What the ranking's arithmetic came to, whether or not it was sent. */
+    used_tokens?: number;
+    budget_tokens?: number;
     events_found?: number;
+    events_selected?: number;
+    events_represented?: number;
+    events_omitted?: number;
+    duplicate_groups?: number;
+    /** Whether events go without being asked for. Off by default here. */
+    autosend?: boolean;
     status?: string;
+    note?: string;
+    extra_fields_requested?: string[];
+    extra_fields_sent?: string[];
+    log_filters?: Array<{ field: string; value: string }>;
+    /** How many identifiers of each class were masked before sending. */
+    identifiers_tokenised?: Record<string, number>;
+    /** How many secrets of each class were replaced, one-way. */
+    secrets_redacted?: Record<string, number>;
   };
 }
 

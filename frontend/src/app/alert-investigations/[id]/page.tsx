@@ -13,6 +13,8 @@ import FalconHostPanel from "@/components/report/FalconHostPanel";
 import InvestigationChain from "@/components/report/InvestigationChain";
 import { AlertLogView } from "@/components/report/AlertLogView";
 import IndicatorSummaryCard from "@/components/report/IndicatorSummaryCard";
+import MarkdownReport from "@/components/report/MarkdownReport";
+import ModelContextPanel from "@/components/report/ModelContextPanel";
 import PageHero from "@/components/ui/PageHero";
 import { MenuItem, OverflowMenu } from "@/components/ui/Primitives";
 import { alertInvestigationExportUrl, cancelAlertInvestigation, createAlertExclusion, deleteAlertInvestigation, getAlertInvestigation, getRunCase, getSuppressionCandidate, sandboxAlertIndicators, type AlertExportFormat, getAlertLogContext } from "@/lib/api";
@@ -484,9 +486,19 @@ export default function AlertInvestigationDetailPage() {
               aiReport?.completed_at
                 ? `Written ${new Date(aiReport.completed_at).toLocaleString()}.`
                 : "",
+              // Both numbers, always. "8 log events were in its context" and
+              // "8 of 842 retrieved were in its context" support very
+              // different levels of confidence in the report below, and the
+              // first was the only one on offer.
               (aiReport?.log_selection?.sent_refs?.length ?? 0) > 0
-                ? `${aiReport?.log_selection?.sent_refs?.length} SIEM log event(s) were in its context.`
-                : "Alert body only — no log events were sent.",
+                ? `${aiReport?.log_selection?.sent_refs?.length} of ${(
+                    aiReport?.log_selection?.events_found ?? 0
+                  ).toLocaleString()} retrieved SIEM log event(s) were in its context.`
+                : (aiReport?.log_selection?.events_found ?? 0) > 0
+                  ? `Alert body only — none of the ${(
+                      aiReport?.log_selection?.events_found ?? 0
+                    ).toLocaleString()} retrieved log events were sent.`
+                  : "Alert body only — no log events were sent.",
             ]
               .filter(Boolean)
               .join(" ")
@@ -509,21 +521,22 @@ export default function AlertInvestigationDetailPage() {
             </div>
           ) : (
             <>
-              <pre
-                style={{
-                  margin: 0,
-                  maxHeight: 420,
-                  overflow: "auto",
-                  fontSize: 12,
-                  lineHeight: 1.65,
-                  color: "var(--text-secondary)",
-                  fontFamily: "var(--font-sans)",
-                  whiteSpace: "pre-wrap",
-                  wordBreak: "break-word",
-                }}
-              >
-                {stripResolvedIdentifiers(aiReport.report_markdown || "") || "No report content returned."}
-              </pre>
+              {/* Rendered, not shown as source. The sectioned format carries
+                  headings and tables, and inside a `<pre>` an analyst reads
+                  `## 4. Chronology` and `|---|---|` as literal characters —
+                  which would make the longer report harder to read than the
+                  short one it replaced. */}
+              <div style={{ maxHeight: 620, overflow: "auto" }}>
+                {stripResolvedIdentifiers(aiReport.report_markdown || "").trim() ? (
+                  <MarkdownReport
+                    markdown={stripResolvedIdentifiers(aiReport.report_markdown || "")}
+                  />
+                ) : (
+                  <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                    No report content returned.
+                  </div>
+                )}
+              </div>
 
               {/* The backend appends a token→value table to the markdown; render
                   it as rows instead of raw pipes (same treatment as the AI
@@ -547,15 +560,42 @@ export default function AlertInvestigationDetailPage() {
                 </div>
               )}
 
-              {aiReport.sanitization_summary && Object.keys(aiReport.sanitization_summary).length > 0 && (
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
-                  {Object.entries(aiReport.sanitization_summary).map(([label, count]) => (
-                    <span key={label} style={metaChipStyle}>
-                      {count} {label} redacted
-                    </span>
-                  ))}
+              {/* What the model had to work from. The report above says what
+                  it concluded; without this an analyst cannot tell whether
+                  that rests on 8 log events or on the alert body alone. */}
+              <div style={{ marginTop: 16 }}>
+                <div style={{ ...sectionLabelStyle, marginBottom: 8 }}>
+                  What the model was given
                 </div>
-              )}
+                <ModelContextPanel report={aiReport} />
+              </div>
+
+              {/* Numeric counts only. `sanitization_summary` also carries the
+                  unresolved-placeholder list, which is not a redaction count
+                  and would render as "…,… tokens_unresolved redacted"; the
+                  panel above states it properly. */}
+              {aiReport.sanitization_summary &&
+                Object.entries(aiReport.sanitization_summary).filter(
+                  ([label, count]) =>
+                    typeof count === "number" &&
+                    count > 0 &&
+                    label !== "tokens_written",
+                ).length > 0 && (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
+                    {Object.entries(aiReport.sanitization_summary)
+                      .filter(
+                        ([label, count]) =>
+                          typeof count === "number" &&
+                          count > 0 &&
+                          label !== "tokens_written",
+                      )
+                      .map(([label, count]) => (
+                        <span key={label} style={metaChipStyle}>
+                          {count as number} {label} redacted
+                        </span>
+                      ))}
+                  </div>
+                )}
             </>
           )}
         </ConsoleModule>

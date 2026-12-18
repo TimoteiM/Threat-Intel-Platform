@@ -681,3 +681,254 @@ def test_nothing_is_appended_when_the_observable_is_already_named():
     report = ("SOC Resolution:\n\nEvent 4688 on WS01 recorded a process start.\n\n"
               "Resolution:\n\nBenign.")
     assert _svc()._ensure_alert_key_observables(report, _RAW) == report
+
+
+# ── the scoped grammar, and the three consumers that could not see it ────
+#
+# The token grammar gained a scope fingerprint — `[HOST_a3f9c1b2c3d4_16]` —
+# and three consumers here went on matching the bare `[A-Z]+_\d+` shape the
+# sanitizer emitted before it. Each was then a no-op on every real report:
+# the leakage scrub never fired, the unresolved-token label never fired, and
+# the Resolved Identifiers table was empty on every run. The first evidence
+# anyone had was a screenshot of a SOC resolution with `[HOST_…_16` in it.
+
+SCOPED = "[HOST_aabbccddeeff_16]"
+SCOPED_MAP = {SCOPED: "EXPWS014", "[ACCOUNT_aabbccddeeff_2]": r"INT\vpaduraru"}
+
+
+def _service() -> AssistantService:
+    return AssistantService(_StubSession(), settings=_build_settings())
+
+
+def test_a_value_leaked_after_a_scoped_token_is_scrubbed() -> None:
+    """The model is told never to expand a token; sometimes it does anyway."""
+    service = _service()
+    assert (
+        service._scrub_token_leakage(f"{SCOPED} (EXPWS014.corp.local) resolved")
+        == f"{SCOPED} resolved"
+    )
+    # Still true for the bare shape, which the non-boundary paths still use.
+    assert service._scrub_token_leakage("[HOST_1] (dc01.corp) ran") == "[HOST_1] ran"
+
+
+def test_a_scoped_token_is_restored_in_the_report() -> None:
+    service = _service()
+    assert (
+        service._restore_tokens(f"the alert fired on {SCOPED} at 14:19", SCOPED_MAP)
+        == "the alert fired on EXPWS014 at 14:19"
+    )
+
+
+def test_a_scoped_token_nothing_can_resolve_becomes_a_description() -> None:
+    """The safety net, which had never once fired on a scoped token.
+
+    An analyst reading "on [HOST_aabbccddeeff_99]" learns nothing and cannot
+    tell a redaction from a defect. "on the affected host" is honest about
+    what is known.
+    """
+    service = _service()
+    text, unresolved = service._replace_unresolved_tokens(
+        "seen on [HOST_aabbccddeeff_99] and [IP_aabbccddeeff_4]", SCOPED_MAP
+    )
+    assert text == "seen on the affected host and the affected IP address"
+    assert unresolved == ("[HOST_aabbccddeeff_99]", "[IP_aabbccddeeff_4]")
+
+
+def test_the_mangled_token_from_the_screenshot_is_handled_end_to_end() -> None:
+    """The exact string that reached a SOC report, through the real order.
+
+    scrub → restore → label, as `run_session` calls them. The token resolves,
+    so it never reaches the label step.
+    """
+    service = _service()
+    sentence = "repeated failed DNS lookups on [HOST_aabbccddeeff_16. The queried name"
+    restored = service._restore_tokens(service._scrub_token_leakage(sentence), SCOPED_MAP)
+    text, unresolved = service._replace_unresolved_tokens(restored, SCOPED_MAP)
+    assert text == "repeated failed DNS lookups on EXPWS014. The queried name"
+    assert unresolved == ()
+
+
+def test_the_identifier_table_lists_the_scoped_tokens_the_report_used() -> None:
+    service = _service()
+    out = service._append_resolved_identifiers(
+        "report body", SCOPED_MAP, written_in=f"the host {SCOPED} did it"
+    )
+    assert "## Resolved Identifiers" in out
+    assert f"| `{SCOPED}` | Hostname | `EXPWS014` |" in out
+    # The account is in the map and NOT in the report, so it is not listed.
+    assert "vpaduraru" not in out
+
+
+def test_the_identifier_table_is_not_a_dump_of_the_whole_map() -> None:
+    """773 identifiers were in the map of the run that prompted this.
+
+    Appending every one of them would bury a 1,200-character report under a
+    table nobody reads — and the tokens a report never used tell a reader
+    nothing about the report.
+    """
+    service = _service()
+    big = {f"[HOST_aabbccddeeff_{n}]": f"HOST{n:03d}" for n in range(1, 400)}
+    out = service._append_resolved_identifiers(
+        "body", big, written_in="only [HOST_aabbccddeeff_7] appears here"
+    )
+    assert out.count("| `[HOST_") == 1
+    assert "HOST007" in out
+
+    # Nothing cited: no table at all, rather than an empty heading.
+    assert service._append_resolved_identifiers("body", big, written_in="no tokens") == "body"
+
+
+@pytest.mark.asyncio
+async def test_the_purpose_reaches_the_prompt_and_the_model_together(monkeypatch) -> None:
+    """The seam, not the halves: one purpose decides both, or neither.
+
+    `purpose` chooses the model (through the registry) and now also chooses
+    how much report to write. They were two expressions of the same fallback
+    at two call sites — a run billed as the manual job and written as the
+    automatic one would read as a model problem and be very hard to find.
+    """
+    seen: dict[str, str] = {}
+
+    session_obj = _build_session("alert_analysis")
+    fake_db = SimpleNamespace(commit=AsyncMock())
+    service = AssistantService(fake_db, settings=_build_settings())
+    service._get_session = AsyncMock(side_effect=[session_obj, session_obj])  # type: ignore[attr-defined]
+
+    async def fake_call(*, model, system, user_text, purpose=None):
+        seen["system"] = system
+        seen["purpose"] = purpose or ""
+        return "SOC Resolution:\n\nNothing of note.\n\nResolution:\n\nBenign."
+
+    monkeypatch.setattr(service, "_call_with_fallback", fake_call)
+
+    await service.run_session(session_obj.id, purpose="alert_analysis_manual")
+
+    assert seen["purpose"] == "alert_analysis_manual"
+    assert "## 4. Chronology" in seen["system"], (
+        "the purpose reached the model but not the prompt, so the manual job "
+        "was billed as detailed and written as a ticket body"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_automatic_run_is_not_given_the_long_format(monkeypatch) -> None:
+    seen: dict[str, str] = {}
+    session_obj = _build_session("alert_analysis")
+    service = AssistantService(SimpleNamespace(commit=AsyncMock()), settings=_build_settings())
+    service._get_session = AsyncMock(side_effect=[session_obj, session_obj])  # type: ignore[attr-defined]
+
+    async def fake_call(*, model, system, user_text, purpose=None):
+        seen["system"] = system
+        return "SOC Resolution:\n\nRoutine.\n\nResolution:\n\nBenign."
+
+    monkeypatch.setattr(service, "_call_with_fallback", fake_call)
+    await service.run_session(session_obj.id, purpose="alert_analysis_auto")
+    assert "## 4. Chronology" not in seen["system"]
+
+
+@pytest.mark.asyncio
+async def test_a_token_left_in_a_report_is_recorded(monkeypatch) -> None:
+    """The defect that took a screenshot to find now has a number.
+
+    `tokens_written` is the denominator on purpose: "2 unresolved" means
+    nothing without how many the model used at all.
+    """
+    session_obj = _build_session("alert_analysis")
+    session_obj.entries[0].raw_text = "hostname=wm-c06.siembiot.int from 10.0.0.1"
+    service = AssistantService(SimpleNamespace(commit=AsyncMock()), settings=_build_settings())
+    service._get_session = AsyncMock(side_effect=[session_obj, session_obj])  # type: ignore[attr-defined]
+
+    async def fake_call(*, model, system, user_text, purpose=None):
+        # One token this session really minted, one it never did.
+        return "[HOST_1] talked to [IP_aabbccddeeff_77] repeatedly."
+
+    monkeypatch.setattr(service, "_call_with_fallback", fake_call)
+    result = await service.run_session(session_obj.id)
+
+    summary = result.sanitization_summary_json or {}
+    assert summary.get("tokens_unresolved") == ["[IP_aabbccddeeff_77]"]
+    assert summary.get("tokens_written") == 2
+    # And the unresolvable one is readable rather than printed raw.
+    assert "[IP_aabbccddeeff_77]" not in result.report_markdown
+    assert "the affected IP address" in result.report_markdown
+
+
+def test_the_observables_sentence_lands_before_the_disposition_in_both_formats() -> None:
+    """The final `Resolution:` line is the point of the ticket.
+
+    The literal search for `"\\nresolution:"` found the concise format's label
+    and not the detailed format's `## Resolution:` heading, so on the longer
+    report this sentence was appended after the disposition instead of before
+    it — the one placement the code says must never happen.
+    """
+    service = _service()
+    raw = [json.dumps({"endpoint": {"name": "NBM0582"}, "filters": [{
+        "highlightedObjects": [
+            {"field": "processFilePath", "value": r"C:\Users\x\Downloads\thing.exe"},
+        ]}]})]
+
+    for report in (
+        "SOC Resolution:\n\nSomething happened.\n\nResolution:\n\nBenign.",
+        "## SOC Resolution:\n\nSomething happened.\n\n## Resolution:\n\nBenign.",
+    ):
+        out = service._ensure_alert_key_observables(report, raw)
+        assert "thing.exe" in out, "the observables sentence was not added at all"
+        disposition = out.rindex("Benign.")
+        assert out.index("thing.exe") < disposition, (
+            f"the sentence landed after the disposition in: {out!r}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_analysis_reports_its_own_reason(monkeypatch) -> None:
+    """Recording a failure must not replace it.
+
+    When the model call left the session's transaction already rolled back,
+    the handler's own `commit()` raised `PendingRollbackError` from inside the
+    `except` block — so that became the exception the caller saw and the text
+    stored in `ai_report.error`. An analyst read "This Session's transaction
+    has been rolled back ... Original exception was: " with nothing after the
+    colon, and the real reason was recorded nowhere.
+    """
+    from sqlalchemy.exc import PendingRollbackError
+
+    session_obj = _build_session("alert_analysis")
+    calls: list[str] = []
+
+    class _Poisoned:
+        """Healthy until the model call fails, then only writable after a
+        rollback — which is the state the real session was left in."""
+
+        def __init__(self) -> None:
+            self.poisoned = False
+
+        async def commit(self) -> None:
+            calls.append("commit")
+            if self.poisoned:
+                raise PendingRollbackError("transaction has been rolled back")
+
+        async def rollback(self) -> None:
+            calls.append("rollback")
+            self.poisoned = False
+
+    db = _Poisoned()
+
+    service = AssistantService(db, settings=_build_settings())
+    service._get_session = AsyncMock(return_value=session_obj)  # type: ignore[attr-defined]
+
+    async def exploding(*, model, system, user_text, purpose=None):
+        db.poisoned = True
+        raise TimeoutError("the provider did not answer in time")
+
+    monkeypatch.setattr(service, "_call_with_fallback", exploding)
+
+    with pytest.raises(TimeoutError) as caught:
+        await service.run_session(session_obj.id)
+
+    assert "did not answer in time" in str(caught.value), (
+        "the caller was told about the bookkeeping, not about the failure"
+    )
+    assert "rollback" in calls, "the handler never made the session writable"
+    assert session_obj.status == "failed"
+    assert "TimeoutError" in (session_obj.error or "")
+    assert "PendingRollbackError" not in (session_obj.error or "")

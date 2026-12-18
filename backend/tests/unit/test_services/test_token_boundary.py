@@ -935,3 +935,130 @@ def test_no_api_or_report_path_can_reach_the_token_map_table():
     assert "services/token_boundary.py" in reachable, (
         "the check found nothing at all, so it is not measuring anything"
     )
+
+
+# ── how a model writes a token back ──────────────────────────────────────
+#
+# `restore` used to require the token byte-exact. The corpus says models do
+# not always oblige: over the 2,000 most recent alert-body runs, 7 carried a
+# token with no closing bracket, and in every one of them the mangled token is
+# byte-identical in `report_markdown_model_safe` — the model's own output,
+# before any code of ours touched it. So this is the model's mangling to
+# tolerate, not a bug of ours to find.
+
+
+def test_a_token_the_model_dropped_the_bracket_from_still_resolves():
+    """The shape that reached an analyst's screen: `[HOST_…_16` with no `]`.
+
+    It survived because every consumer matched the token exactly, so the one
+    character the model omitted was the difference between a hostname and a
+    placeholder in a SOC report.
+    """
+    restored = tb.restore_written(
+        "repeated failed lookups on [HOST_aabbccddeeff_16. The queried name",
+        {"[HOST_aabbccddeeff_16]": "EXPWS014"},
+    )
+    assert restored.text.startswith("repeated failed lookups on EXPWS014.")
+    assert restored.substituted == 1
+    assert restored.unresolved == ()
+
+
+def test_an_index_this_map_never_issued_is_not_guessed_at():
+    """No back-off to a shorter index: that invents an identifier.
+
+    With `[HOST_…_1]` in the map and `[HOST_…_17` in the text, resolving the
+    longest known prefix gives `EXPDC001` followed by a stray `7` — printed as
+    `EXPDC0017`, which reads as a hostname and is not one. A label is worse
+    writing and a true statement.
+    """
+    text = "activity on [HOST_aabbccddeeff_17 was seen"
+    restored = tb.restore_written(text, {"[HOST_aabbccddeeff_1]": "EXPDC001"})
+    assert restored.text == text
+    assert restored.unresolved == ("[HOST_aabbccddeeff_17",)
+    assert "EXPDC0017" not in restored.text
+
+    labelled = tb.restore_written(
+        text, {"[HOST_aabbccddeeff_1]": "EXPDC001"}, label_for=lambda _p: "the host"
+    )
+    assert labelled.text == "activity on the host was seen"
+
+
+def test_a_unc_path_is_not_mistaken_for_a_markdown_escape():
+    """`\\\\[HOST_…_2]\\finance` is a UNC path, not an escaped token.
+
+    The restore tolerates `\\[HOST_…\\]` because models markdown-escape
+    brackets. A UNC server is the other thing a backslash before a token
+    means, and a guard written the obvious way broke this both ways: eating
+    one slash of the `\\\\`, then matching nothing at all.
+    """
+    tokenised = r"-File \\[HOST_aabbccddeeff_2]\finance\q3.xlsx"
+    restored = tb.restore_written(tokenised, {"[HOST_aabbccddeeff_2]": "ZZSENTFS01"})
+    assert restored.text == r"-File \\ZZSENTFS01\finance\q3.xlsx"
+
+    escaped = r"on \[HOST_aabbccddeeff_2\] today"
+    assert (
+        tb.restore_written(escaped, {"[HOST_aabbccddeeff_2]": "ZZSENTFS01"}).text
+        == "on ZZSENTFS01 today"
+    )
+
+
+def test_one_token_has_one_spelling_however_the_model_cased_it():
+    """Upper-casing the whole token upper-cases the hex fingerprint too.
+
+    That is how the first version of this missed every lookup: the map holds
+    `[HOST_aabb…_1]` and the comparison asked for `[HOST_AABB…_1]`.
+    """
+    assert tb.canonical_token("[host_AABBCCDDEEFF_3]") == "[HOST_aabbccddeeff_3]"
+    assert tb.canonical_token("[HOST_3]") == "[HOST_3]"
+    assert tb.canonical_token("not a token") == "not a token"
+    restored = tb.restore_written(
+        "on [host_AABBCCDDEEFF_3]", {"[HOST_aabbccddeeff_3]": "EXPDC002"}
+    )
+    assert restored.text == "on EXPDC002"
+
+
+def test_an_unscoped_token_resolves_only_against_a_map_that_holds_it():
+    """The sanitizer's own `[HOST_1]` is resolvable; a boundary's map has none.
+
+    `AssistantService` merges the sanitizer's bare map with the boundary's
+    scoped one and passes both, so a bare token there is this session's and
+    comes back as a value. A boundary's own map holds scoped keys only, so the
+    same call leaves a bare token standing rather than resolving it under
+    whichever investigation happens to be open.
+    """
+    assert tb.restore_written("on [HOST_1]", {"[HOST_1]": "EXPDC002"}).text == "on EXPDC002"
+    assert _boundary().restore("on [HOST_1]") == "on [HOST_1]"
+
+
+def test_every_minted_prefix_is_listed():
+    """`KNOWN_PREFIXES` is a hand-maintained list, so it is checked.
+
+    The display matcher is built from it. A class minted under a prefix not
+    listed here would not be matched — so it would never be resolved and never
+    be labelled, which is exactly the failure this whole family is about.
+    """
+    boundary = _boundary()
+    out = boundary.tokenize(
+        "computername: EXPDC002 user: jdoe srcip: 203.0.113.9 "
+        "mail: a.b@corp.example "
+        "sid: S-1-5-21-1111111111-2222222222-3333333333-1001 "
+        + r"-File \\FILESRV01\share\x.xlsx"
+    )
+    minted = {m.group("prefix") for m in tb.TOKEN_RE.finditer(out)}
+    assert minted, "nothing was tokenised, so this test measures nothing"
+    assert minted <= set(tb.KNOWN_PREFIXES), (
+        f"{sorted(minted - set(tb.KNOWN_PREFIXES))} is minted but not listed in "
+        f"KNOWN_PREFIXES, so WRITTEN_TOKEN_RE cannot see it"
+    )
+    assert {"HOST", "ACCOUNT", "IP", "EMAIL", "SID"} <= minted
+
+
+def test_the_count_of_what_could_not_be_resolved_comes_back():
+    """A token left in a report was invisible until something counted it."""
+    restored = tb.restore_written(
+        "[HOST_aabbccddeeff_1] talked to [IP_aabbccddeeff_9] and [HOST_aabbccddeeff_1] again",
+        {"[HOST_aabbccddeeff_1]": "EXPDC002"},
+    )
+    assert restored.substituted == 2
+    # Listed once, not twice: it is one unresolved identifier, seen twice.
+    assert restored.unresolved == ("[IP_aabbccddeeff_9]",)

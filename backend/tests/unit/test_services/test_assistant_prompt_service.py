@@ -187,3 +187,90 @@ def test_the_length_rules_are_not_appended_twice():
     from app.analyst import analysis_guidance as g
     assert g.PROCESS_SUMMARIZATION.strip() in WRITING_STYLE_SOC_RESOLUTION
     assert g.DROP_LOW_VALUE_DETAIL.strip() in WRITING_STYLE_SOC_RESOLUTION
+
+
+# ── how much report to write ─────────────────────────────────────────────
+#
+# The ticket body is 120-250 words and forbids headings — deliberately, for a
+# ticket. Asked for the depth an analyst gets from the aSIEMmetry agent
+# platform, the answer is a second OUTPUT FORMAT over the same discipline
+# rules, chosen by the job rather than by a deployment-wide setting.
+
+
+def test_the_manual_job_gets_the_sectioned_report() -> None:
+    system, _ = prompt_service.build_alert_analysis_prompt(
+        title="t", sanitized_entries=[], purpose="alert_analysis_manual"
+    )
+    assert prompt_service.depth_for_purpose("alert_analysis_manual") == "detailed"
+    for heading in (
+        "## 1. Summary",
+        "## 2. Alert details",
+        "## 4. Chronology",
+        "## 5. Threat intelligence",
+        "## 8. What was not established",
+    ):
+        assert heading in system, heading
+
+
+def test_the_automatic_job_still_writes_a_ticket_body() -> None:
+    """Volume path, and the text that goes straight into a ticket.
+
+    Depth follows the job for the reason the model registry already encodes:
+    one `.env` flag would have forced the same answer on both.
+    """
+    system, _ = prompt_service.build_alert_analysis_prompt(
+        title="t", sanitized_entries=[], purpose="alert_analysis_auto"
+    )
+    assert prompt_service.depth_for_purpose("alert_analysis_auto") == "concise"
+    assert "## 4. Chronology" not in system
+    assert "Prefer 120-250 words for a normal alert." in system
+    # An unknown or absent purpose gets the cheaper, shorter one.
+    assert prompt_service.depth_for_purpose(None) == "concise"
+    assert prompt_service.depth_for_purpose("something_new") == "concise"
+
+
+def test_both_depths_carry_the_same_discipline_and_classification_rules() -> None:
+    """The preamble is shared, not copied.
+
+    Every rule in it was put there by a specific failure — the Event ID list,
+    "lack of context is not Suspicious", the ban on expanding a token in
+    parentheses. A second copy would be the stale one inside a month, which
+    this codebase has nine examples of.
+    """
+    concise = prompt_service.ALERT_ANALYSIS_SYSTEM_PROMPT
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    for rule in (
+        "EVIDENCE DISCIPLINE",
+        "CLASSIFICATION LOGIC",
+        "Lack of additional context does NOT by itself mean",
+        'Write "[HOST_2]", never "[HOST_2] (host.example)"',
+        "4732, 4733, 4728, 4729, 4746 and 4756",
+        "INCONCLUSIVE",
+    ):
+        assert rule in concise, f"{rule} left the concise prompt"
+        assert rule in detailed, f"{rule} is missing from the detailed prompt"
+
+
+def test_the_detailed_report_still_ends_in_a_resolution_line() -> None:
+    """Consumers find the disposition by looking for the last `Resolution:`.
+
+    `AssistantService._insert_observables` inserts before it so the ticket's
+    final line stays final. A format that dropped the line would have made the
+    report longer and less usable at once.
+    """
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    assert "## SOC Resolution:" in detailed
+    assert detailed.rindex("## Resolution:") > detailed.rindex("## SOC Resolution:")
+
+
+def test_the_detailed_format_asks_for_nothing_the_platform_cannot_supply() -> None:
+    """A heading with no input is an invitation to invent one.
+
+    The model is given four things: the alert body, the analyst's context, the
+    VERIFIED RESULTS block and the SIEM LOG CONTEXT block. aSIEMmetry's report
+    has sections this platform has no stage behind — hypothesis rounds, an
+    evidence ledger, a critic — and asking for those would produce fiction.
+    """
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    for absent in ("Hypotheses tested", "evidence ledger", "ROUNDS", "the critic"):
+        assert absent not in detailed, f"{absent} has no stage behind it here"

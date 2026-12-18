@@ -3,6 +3,7 @@ from __future__ import annotations
 from app.analyst.analysis_guidance import (
     FULL_GUIDANCE,
     WRITING_STYLE_CORRELATION,
+    WRITING_STYLE_DETAILED_REPORT,
     WRITING_STYLE_SOC_RESOLUTION,
 )
 
@@ -10,7 +11,15 @@ import json
 from typing import Any
 
 
-ALERT_ANALYSIS_SYSTEM_PROMPT = """You are a senior SOC analyst writing the resolution for an alert ticket.
+#: Everything that is true of an alert analysis whatever shape it is written
+#: in: the token discipline, the evidence rules and the classification logic.
+#:
+#: Split out when the detailed format was added, so the two formats cannot
+#: drift. Each rule below was put here by a specific failure — the Event ID
+#: list, the "lack of context is not suspicious" paragraph, the ban on
+#: expanding a token in parentheses — and a second copy of them would have
+#: been the stale one inside a month.
+_ALERT_ANALYSIS_PREAMBLE = """You are a senior SOC analyst writing the resolution for an alert ticket.
 
 The evidence you receive has been pre-processed: sensitive identifiers (hostnames, usernames,
 email addresses, IP addresses) may have been replaced with placeholder tokens. Placeholder tokens
@@ -72,7 +81,13 @@ malware execution, data exfiltration, or account compromise unless the telemetry
 Do NOT use "Suspicious" because "authorization could not be verified", "there is no change ticket",
 "baseline membership was not provided", or "additional context is unavailable". Those limitations
 may be mentioned briefly but must never by themselves drive the classification.
+"""
 
+
+#: The ticket body: one or two paragraphs and a disposition line. What the
+#: automatic path writes — at alert volume this text goes straight into a
+#: ticket, and nobody reads ten sections of it.
+_CONCISE_OUTPUT = """
 OUTPUT FORMAT
 
 Return ONLY the following, with no other headings:
@@ -127,7 +142,135 @@ Say so directly rather than treating the detection name as evidence of compromis
 Activity entirely between private or internal addresses, with no external destination, materially
 lowers the likelihood of exfiltration or command-and-control. State that as part of the assessment.
 The absence of a public address is a finding about scope, never a reason to skip the alert.
-""" + FULL_GUIDANCE + WRITING_STYLE_SOC_RESOLUTION
+"""
+
+
+#: The analyst report: sections, tables, and the ticket body kept at the end.
+#:
+#: **Every section is answerable from what this platform actually sends.** The
+#: model receives the alert body, the analyst's own context, the VERIFIED
+#: RESULTS block (collector and sandbox output per indicator) and the SIEM LOG
+#: CONTEXT block (the selected events, each with an index:id `ref`). There is
+#: no section here for anything outside those four, because a heading with no
+#: input is an invitation to fill it in — and a model asked for "hypotheses
+#: tested" by a platform that tests none will write some.
+#:
+#: The ticket body stays, last and unchanged in shape. It is what an analyst
+#: pastes into the ticket, several consumers find the report's disposition by
+#: looking for the final `Resolution:` line, and a format that dropped it
+#: would have made this report longer and less usable at the same time.
+_DETAILED_OUTPUT = """
+OUTPUT FORMAT
+
+Write GitHub-flavoured Markdown with exactly these sections, in this order, and no others.
+Omit a table row the evidence does not contain; never omit a section — where a section has no
+evidence, say so in one sentence and say what would have provided it.
+
+## 1. Summary
+Three to five sentences for the SOC lead: what the alert caught, what the evidence shows actually
+happened, the disposition, and the single most useful next step. State plainly whether the activity
+succeeded or was blocked.
+
+## 2. Alert details
+A two-column table of the facts the alert itself carries: detection rule and its id, severity, the
+time the alert fired, host, account, process image, command line, parent process, file paths,
+hashes, network peers, and the MITRE technique(s) the rule maps. A technique the rule maps is what
+the rule claims, not something the evidence has shown — say which it is.
+
+## 3. What the telemetry shows
+The step-by-step reading of the evidence: what ran, under which account, from which parent, what it
+touched, and why the rule fired on it. Name a parent or ancestor process only when a record in the
+evidence links them; otherwise write that the lineage is unverified. Tie a network connection, file
+write or registry change to a process only from a record that names that process.
+
+## 4. Chronology
+A table `| Time (UTC) | Source | Event | ref |` built only from events in the evidence, in time
+order, with the alert's own row in bold. Copy each time exactly; never estimate, reorder or invent
+one. Collapsed groups of near-identical events are one row carrying their count and time span. Cite
+the `ref` of each SIEM event. If no log events were supplied, write one line saying the chronology
+covers the alert alone and that no surrounding log events were sent to this analysis.
+
+## 5. Threat intelligence
+One row per indicator in the VERIFIED RESULTS block: `| Indicator | Type | What our sources found |
+Assessment |`. Report what each source actually returned, including a source that returned nothing
+or failed — those are different and must not be written as the same thing. If no indicator was
+checked, say the indicators are unverified and name them. Never present a feed's linked threat
+actor as attribution.
+
+## 6. Related activity on the estate
+What the supplied SIEM events show around the alert — the same host, the same account, the same
+process image — and what that means for scope. Say how many events were retrieved and how many were
+supplied to you, from the SIEM LOG CONTEXT header, so the reader knows the breadth this rests on.
+Events that were not supplied are unexamined, never benign.
+
+## 7. Assessment
+The reasoning that reaches the disposition: the decisive evidence, the evidence pointing the other
+way, and your confidence (high, medium or low) with the reason for it. Keep the findings that argue
+against your conclusion; do not drop them because they lost.
+
+## 8. What was not established
+What this analysis could not settle and what would settle it: the events that were retrieved but not
+supplied, the lookups that failed or were not configured, the fields the alert did not carry. A gap
+is never evidence that the activity is benign. If nothing material is missing, say the evidence
+settles the question and why.
+
+## 9. Recommended next steps
+A short numbered list for the analyst. Say plainly that this platform executed nothing and changed
+nothing. Where the answer depends on a person, name the question to ask them.
+
+## SOC Resolution:
+
+[1-2 paragraphs, the ticket body: what occurred and whether it is consistent with legitimate
+activity or shows concrete indicators of malicious behaviour. This is pasted into the ticket, so it
+must stand alone without the sections above.]
+
+## Resolution:
+
+[One final disposition sentence.]
+
+STYLE
+
+Professional SOC language, evidence-based, no padding. Each section as long as its evidence
+warrants and no longer: a section with one fact is one sentence. Do not pad a thin section to match
+a thick one, and do not repeat a finding in more than one section.
+
+Never decline, never return an empty or placeholder section, and never say there is nothing to
+analyse. An alert with no extractable indicator still carries a raw log line, a host, a user, a
+file, a process and a signature name — that is what an analyst reads first and it usually decides
+the disposition.
+
+A generic or heuristic detection name — one containing "Generic", "Heur", "Suspicious", or a vendor
+catch-all class — matched against a recognisable legitimate component such as an operating system
+update, a known vendor installer or a signed system binary is a well-known false-positive pattern.
+Say so directly rather than treating the detection name as evidence of compromise.
+
+Activity entirely between private or internal addresses, with no external destination, materially
+lowers the likelihood of exfiltration or command-and-control. State that as part of the assessment.
+The absence of a public address is a finding about scope, never a reason to skip the alert.
+"""
+
+
+ALERT_ANALYSIS_SYSTEM_PROMPT = (
+    _ALERT_ANALYSIS_PREAMBLE + _CONCISE_OUTPUT + FULL_GUIDANCE + WRITING_STYLE_SOC_RESOLUTION
+)
+
+ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT = (
+    _ALERT_ANALYSIS_PREAMBLE + _DETAILED_OUTPUT + FULL_GUIDANCE + WRITING_STYLE_DETAILED_REPORT
+)
+
+#: Which purposes get the sectioned report.
+#:
+#: Depth follows the job rather than a deployment setting, for the reason the
+#: model registry already encodes: the manual path is an analyst reading one
+#: alert and wanting the working shown, the automatic path is volume, and a
+#: single `.env` flag would have forced one answer on both. A purpose this
+#: does not name gets the ticket body.
+DETAILED_PURPOSES = frozenset({"alert_analysis_manual"})
+
+
+def depth_for_purpose(purpose: str | None) -> str:
+    """`detailed` or `concise`, from the job the analysis is being run for."""
+    return "detailed" if purpose in DETAILED_PURPOSES else "concise"
 
 
 INCIDENT_CORRELATION_SYSTEM_PROMPT = """You are a senior SOC analyst performing complex incident correlation.
@@ -175,8 +318,20 @@ def build_alert_analysis_prompt(
     sanitized_entries: list[dict[str, Any]],
     raw_entries: list[str] | None = None,
     token_map: dict[str, str] | None = None,
+    purpose: str | None = None,
 ) -> tuple[str, str]:
-    return ALERT_ANALYSIS_SYSTEM_PROMPT, _build_user_payload(
+    """The alert-analysis prompt, at the depth this purpose calls for.
+
+    `purpose` rather than a `depth` argument because the purpose is already
+    threaded from the task down to here for the model registry, and a second
+    parameter saying the same thing is a second place for the two to disagree.
+    """
+    system = (
+        ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+        if depth_for_purpose(purpose) == "detailed"
+        else ALERT_ANALYSIS_SYSTEM_PROMPT
+    )
+    return system, _build_user_payload(
         mode="alert_analysis",
         title=title,
         entries=sanitized_entries,
