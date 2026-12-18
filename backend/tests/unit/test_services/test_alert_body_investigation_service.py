@@ -840,3 +840,24 @@ def test_a_run_that_names_no_detection_asks_nothing_and_says_so(monkeypatch):
     recorded = (payload.get("ai_report") or {}).get("detection_history") or {}
     assert recorded.get("looked_up") is False
     assert recorded.get("sent") is False
+
+
+def test_retrieved_log_events_are_actually_sent_to_the_model():
+    """**The defect behind "is our model weaker".**
+
+    Measured over 30 days before this changed: 2,217 runs carried a log
+    selection, 2,013 of them retrieved events, and **4** sent any to the
+    model. 1,974 sat at `advisory_only` — the ranking ran, the events were
+    stored, the log view displayed them, and the verdict was written without
+    a single log line in the prompt.
+
+    The old default's reasoning was that "an analyst deciding costs nothing
+    and is better targeted than a ranking". It costs nothing because it
+    almost never happens: four runs in two thousand.
+
+    Read off the real settings object rather than an injected one, because
+    the shipped default is the thing that changed.
+    """
+    from app.config import get_settings
+
+    assert get_settings().alert_log_ai_autosend is True

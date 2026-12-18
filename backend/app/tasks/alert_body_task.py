@@ -55,7 +55,46 @@ CARRIED_THROUGH_REANALYSIS: tuple[str, ...] = (
     # record erased here, queries, absences and progress alike. It is
     # written by a different task, so nothing in this one rebuilds it.
     "deep_investigation",
+    # A withdrawn verdict. `verdict_history_service` writes it here precisely
+    # so the run cannot go on asserting a conclusion that was retracted —
+    # losing it would resurrect the old verdict with no notice that anyone had
+    # taken it back, which is the contradiction that module exists to prevent.
+    # Found by enumerating the key universe before enabling automatic
+    # re-analysis, not by reading this list: it was the ONE key of 36 in
+    # production that was neither carried here nor rebuilt by the pipeline.
+    "superseded",
 )
+
+#: What the pipeline builds fresh on every run. Named so `_dropped_keys` can
+#: tell "this analysis recomputed it" from "this analysis deleted it".
+#:
+#: Deliberately NOT used to carry keys forward. Carrying an *output* would be
+#: worse than losing it: an analysis whose AI call failed would keep showing
+#: the previous run's verdict as though it were this one's.
+REBUILT_BY_ANALYSIS: frozenset[str] = frozenset({
+    "ai_report", "attack_assessment", "completed_at", "context", "duration_ms",
+    "event_reports", "exclusions", "extraction", "external_ref",
+    "indicator_reports", "indicator_summary", "log_context",
+    "prior_investigations", "reports", "run_id", "schema_version", "source",
+    "spawned_investigations", "started_at", "summary", "watchlist",
+})
+
+
+def _dropped_keys(previous: dict[str, Any] | None, payload: dict[str, Any]) -> list[str]:
+    """Keys this analysis is about to delete that nobody declared.
+
+    `CARRIED_THROUGH_REANALYSIS` is a hand-maintained registry, and the rule
+    for those here is that a hand-kept list is acceptable only where something
+    fails when it is incomplete. Nothing failed: a key added elsewhere in the
+    payload simply vanished on the next analysis, silently, with no error.
+
+    This does not fix the registry — it makes it loud. Deriving the list would
+    mean carrying outputs forward, which is the worse bug. So the list stays
+    explicit and anything outside it is reported by name.
+    """
+    return sorted(
+        set(previous or {}) - set(payload) - set(CARRIED_THROUGH_REANALYSIS) - REBUILT_BY_ANALYSIS
+    )
 
 TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 
@@ -171,6 +210,18 @@ def run_alert_body_investigation_task(
         for carried in CARRIED_THROUGH_REANALYSIS:
             if carried in (run.result_json or {}):
                 payload[carried] = (run.result_json or {})[carried]
+        # Anything about to be deleted that nobody declared. Now that a closed
+        # window re-analyses on its own, this runs ~44 times a day instead of
+        # only when an analyst asks, so an undeclared key would be erased
+        # across the estate before anyone noticed it existed.
+        dropped = _dropped_keys(run.result_json, payload)
+        if dropped:
+            logger.warning(
+                "Run %s: analysis is deleting result_json key(s) that are neither "
+                "rebuilt nor carried: %s. Add them to CARRIED_THROUGH_REANALYSIS "
+                "or to REBUILT_BY_ANALYSIS.",
+                parsed_id, ", ".join(dropped),
+            )
         # The stored summary, now that the analysis has run over it. Marking it
         # analysed here — after the verdict exists — is what makes
         # `new_logs_since_analysis` mean something later.

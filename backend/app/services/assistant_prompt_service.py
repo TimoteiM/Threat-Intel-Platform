@@ -177,6 +177,15 @@ time the alert fired, host, account, process image, command line, parent process
 hashes, network peers, and the MITRE technique(s) the rule maps. A technique the rule maps is what
 the rule claims, not something the evidence has shown — say which it is.
 
+**Copy every path, key and identifier character for character.** A Windows path or registry key
+is only useful if it can be pasted into a console or searched for, and a separator you drop makes
+it neither. `HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\AMSI\\Providers\\{GUID}` is six backslashes
+and every one of them belongs in your answer; `HKLMSOFTWAREWOW6432Node...` names nothing that
+exists. The same goes for `C:\\Program Files\\Vendor\\service.exe`. Do not treat a backslash as an escape
+character to be swallowed, and do not normalise, shorten or prettify a value — if the alert shows
+it doubled, you may write it singly, but you may never write it with the separators missing. If a
+value is too long for a table cell, keep it whole anyway.
+
 ## 3. What the telemetry shows
 The step-by-step reading of the evidence: what ran, under which account, from which parent, what it
 touched, and why the rule fired on it. Name a parent or ancestor process only when a record in the

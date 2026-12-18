@@ -89,7 +89,7 @@ def complete_one(row_id: uuid.UUID) -> dict[str, object]:
         )
         before = len(row.logs or [])
         row = store.record_attempt(db, row, context)
-        analysis_outcome = _maybe_reanalyse(row, before)
+        analysis_outcome = _maybe_reanalyse(db, run, row, before)
         result = {
             "row": str(row_id),
             "run": str(row.run_id),
@@ -300,33 +300,71 @@ def schedule_followup(row: AlertLogContext) -> str | None:
     return getattr(async_result, "id", None)
 
 
-def _maybe_reanalyse(row: AlertLogContext, before: int) -> str:
-    """Decide what happens to the analysis now that late logs have landed.
+def _maybe_reanalyse(
+    db: Session,
+    run: AlertBodyInvestigationRun,
+    row: AlertLogContext,
+    before: int,
+) -> str:
+    """Analyse again, now that the rest of the window has landed.
 
-    Default is to leave it and say so. Two reasons, and the second is the one
-    that settles it:
+    **This used to default to leaving the verdict alone.** Two reasons were
+    given, and both were measured on 2026-12-18:
 
-    * A model call per completed window is a real cost on a platform that
-      ingests thousands of alerts a day, most of which are noise.
-    * Re-analysis rewrites the run payload wholesale, and that is exactly how a
-      CAPE sandbox report written into an investigation's evidence went missing
-      — the second writer replaced what the first had added. Doing that
-      automatically to every live alert would be repeating a known failure at
-      volume.
+    * "A model call per completed window is a real cost on a platform that
+      ingests thousands of alerts a day." This platform runs **74 alerts a
+      day**, of which **44 gain logs after their analysis**. The premise was
+      out by a factor of thirty, and the exemption it justified was the whole
+      defect.
+    * "Re-analysis rewrites the run payload wholesale, and that is how a CAPE
+      sandbox report went missing." Still true, and still the thing to be
+      careful about — so this goes through `alert_reanalysis.stage`, the same
+      helper the analyst's button uses, which keeps the superseded verdict
+      under `previous_analyses` and records who asked and why. Calling
+      `run_alert_body_investigation_task` directly, as this did, skipped all
+      of that: the verdict was replaced with no record that there had been
+      another one.
 
-    So the late logs are attached, the analysis is marked as not having seen
-    them, and an analyst decides. ALERT_LOG_REANALYSE_ON_COMPLETE flips it.
+    What the default cost: verdicts saw a pooled 75.9% of the events their own
+    window eventually held, 1,332 of 2,031 were written before it closed, and
+    those missed a median of 151 events each. The AMSI alert of 2026-12-18 is
+    the extreme — every one of the three OpenSearch nodes answered HTTP 500
+    during its analysis, the follow-up then recovered all 96 events, and the
+    verdict stood on nought of ninety-six.
+
+    `ALERT_LOG_REANALYSE_ON_COMPLETE=false` restores the old behaviour.
     """
     added = len(row.logs or []) - before
     if added <= 0:
         return "unchanged"
-    if not getattr(get_settings(), "alert_log_reanalyse_on_complete", False):
+    if not getattr(get_settings(), "alert_log_reanalyse_on_complete", True):
         return "flagged_for_analyst"
 
+    from app.services import alert_reanalysis
     from app.tasks.alert_body_task import run_alert_body_investigation_task
 
+    # The previous verdict is kept before the task is queued, not after: the
+    # worker rebuilds `result_json` from scratch and reads this payload as its
+    # starting point, so staging afterwards would write history the rebuild
+    # has already stepped over.
+    payload, request_id = alert_reanalysis.stage(
+        run.result_json or {},
+        requested_by="window-complete",
+        reason=(
+            f"The alert's log window closed with {added} event"
+            f"{'s' if added != 1 else ''} that the first analysis never saw."
+        ),
+    )
+    run.result_json = payload
+    run.status = "queued"
+    db.add(run)
+    db.commit()
+
     run_alert_body_investigation_task.delay(str(row.run_id))
-    logger.info("Re-analysis queued for run %s after %s late log events", row.run_id, added)
+    logger.info(
+        "Re-analysis queued for run %s after %s late log event(s), request %s",
+        row.run_id, added, request_id,
+    )
     return "reanalysis_queued"
 
 

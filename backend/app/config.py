@@ -509,7 +509,13 @@ class Settings(BaseSettings):
     # rewrites the run payload. Off by default: the late logs are attached, the
     # analysis is marked as having been formed without them, and an analyst
     # decides. See docs/alert-log-context.md.
-    alert_log_reanalyse_on_complete: bool = False
+    #: Analyse again once the alert's log window has closed and late events
+    #: landed. **Default flipped to True on 2026-12-18.** Measured: verdicts
+    #: saw a pooled 75.9% of the events their window eventually held, and
+    #: 1,332 of 2,031 were written before it closed, missing a median of 151
+    #: events each. The old default was justified by "thousands of alerts a
+    #: day"; this platform runs 74, of which 44 would re-analyse.
+    alert_log_reanalyse_on_complete: bool = True
     # Observed, not configured here: daily indices run 120 days back on this
     # cluster. Used to tell "retry this" from "the logs are gone".
     opensearch_retention_days: int = 120
@@ -559,7 +565,17 @@ class Settings(BaseSettings):
     # and is better targeted than a ranking.
     #
     # Turning this on restores automatic context for deployments that want it.
-    alert_log_ai_autosend: bool = False
+    # **On since 2026-12-18.** It was off, and the measurement that justified
+    # that ("an analyst deciding costs nothing and is better targeted than a
+    # ranking") assumed an analyst who selects. Over 30 days: 2,217 runs with
+    # a log selection, 2,013 of them retrieved events, and **4** sent any to
+    # the model. 1,974 sat at `advisory_only`. So the ranking ran, the events
+    # were stored, the log view showed them — and 99.8% of verdicts were
+    # written without a single log line in the prompt.
+    #
+    # The +15.6% input tokens (5,877 -> 6,794 a call) stands and is the price.
+    # Set ALERT_LOG_AI_AUTOSEND=false to go back.
+    alert_log_ai_autosend: bool = True
 
     @property
     def opensearch_tenant_value_list(self) -> list[str]:

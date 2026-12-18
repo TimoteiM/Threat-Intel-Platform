@@ -239,10 +239,36 @@ async def _analyse(
     engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
     session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
     try:
-        return await _run_assistant(
+        report = await _run_assistant(
             session_factory, entry_text=entry_text, title=title,
             model=model, purpose=purpose, boundary=boundary,
         )
+        # **Separators back into the Windows paths, from the alert body.**
+        #
+        # Here and not earlier: the boundary has restored real values by this
+        # point, so the model's prose and the true paths are both in hand for
+        # the first and only time. The alert body is the unsanitised original,
+        # which is what makes it the authority — it is the same string the
+        # model was shown, before tokenisation.
+        #
+        # Asked the model first and it refused to comply: the detailed prompt
+        # carries an explicit character-for-character rule with both the right
+        # and the wrong shape spelled out, and the next live run still wrote
+        # one mangled key and four mangled paths. A transformation with one
+        # correct answer belongs in code.
+        if isinstance(report, dict) and report.get("report_markdown"):
+            from app.services import report_path_fidelity
+
+            fixed = report_path_fidelity.repair(
+                report["report_markdown"], alert_body=alert_body,
+            )
+            report["report_markdown"] = fixed.text
+            # Recorded, not silent: a corrector nobody can see is
+            # indistinguishable from a model that got it right, and the count
+            # is how anyone would ever notice the model improving or getting
+            # worse at this.
+            report["paths_repaired"] = fixed.count
+        return report
     finally:
         # Must be awaited on the loop that opened the connections.
         await engine.dispose()

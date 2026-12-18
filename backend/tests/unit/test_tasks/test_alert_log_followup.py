@@ -305,36 +305,143 @@ def test_recovery_refuses_to_reopen_anything_while_the_cluster_is_still_down(mon
     assert "still not reachable" in result["reason"]
 
 
-def test_late_logs_do_not_silently_trigger_a_model_call(monkeypatch):
-    """Default is to flag, not to re-analyse: a model call per completed window
-    is a real cost, and re-analysis rewrites the run payload wholesale — which
-    is how a CAPE report written into an investigation's evidence was lost."""
+class _Run:
+    """The columns `_maybe_reanalyse` reads and writes on the run."""
+
+    def __init__(self, result_json=None):
+        self.result_json = result_json if result_json is not None else {}
+        self.status = "completed"
+
+
+class _DB:
+    def __init__(self):
+        self.added, self.commits = [], 0
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    def commit(self):
+        self.commits += 1
+
+
+def _reanalysis_harness(monkeypatch, *, enabled=True):
     from app.tasks import alert_log_followup_task as task
 
-    monkeypatch.setattr(task, "get_settings", lambda: Settings())
-    row = Row(logs=[_log("a"), _log("b")])
-    assert task._maybe_reanalyse(row, before=1) == "flagged_for_analyst"
-    assert task._maybe_reanalyse(row, before=2) == "unchanged"
-
-
-def test_the_setting_can_turn_automatic_re_analysis_on(monkeypatch):
-    from app.tasks import alert_log_followup_task as task
-
-    class On(Settings):
-        alert_log_reanalyse_on_complete = True
+    class Flag(Settings):
+        alert_log_reanalyse_on_complete = enabled
 
     queued: list = []
-    monkeypatch.setattr(task, "get_settings", lambda: On())
+    monkeypatch.setattr(task, "get_settings", lambda: Flag())
 
     class _Task:
         @staticmethod
-        def delay(run_id): queued.append(run_id)
+        def delay(run_id):
+            queued.append(run_id)
 
     import app.tasks.alert_body_task as body
     monkeypatch.setattr(body, "run_alert_body_investigation_task", _Task)
+    return task, queued
 
-    assert task._maybe_reanalyse(Row(logs=[_log("a"), _log("b")]), before=0) == "reanalysis_queued"
-    assert queued
+
+def test_a_closed_window_re_analyses_by_default(monkeypatch):
+    """**The default was flipped on 2026-12-18 and this is the assertion.**
+
+    It used to flag for an analyst, justified by "thousands of alerts a day".
+    Measured: this platform runs 74 a day, 44 of which gain logs after their
+    analysis, and verdicts saw a pooled 75.9% of the events their own window
+    eventually held. The exemption's premise was out by a factor of thirty.
+    """
+    task, queued = _reanalysis_harness(monkeypatch)
+    db, run = _DB(), _Run({"ai_report": {"report_markdown": "first pass"}})
+
+    outcome = task._maybe_reanalyse(db, run, Row(logs=[_log("a"), _log("b")]), before=0)
+
+    assert outcome == "reanalysis_queued"
+    assert queued == ["11111111-1111-1111-1111-111111111111"]
+
+
+def test_nothing_happens_when_the_window_gained_nothing(monkeypatch):
+    """The control. A follow-up that read no new events must not spend a model
+    call, or every sweep would re-analyse the whole estate on a timer."""
+    task, queued = _reanalysis_harness(monkeypatch)
+    db, run = _DB(), _Run()
+
+    assert task._maybe_reanalyse(db, run, Row(logs=[_log("a")]), before=1) == "unchanged"
+    assert task._maybe_reanalyse(db, run, Row(logs=[_log("a")]), before=5) == "unchanged"
+    assert queued == []
+    assert db.commits == 0, "a no-op wrote to the run"
+
+
+def test_the_setting_still_turns_automatic_re_analysis_off(monkeypatch):
+    """The old behaviour is a switch, not a deletion: a deployment that cannot
+    afford the second pass sets ALERT_LOG_REANALYSE_ON_COMPLETE=false and gets
+    the late logs attached and flagged, exactly as before."""
+    task, queued = _reanalysis_harness(monkeypatch, enabled=False)
+    db, run = _DB(), _Run({"ai_report": {"report_markdown": "first pass"}})
+
+    outcome = task._maybe_reanalyse(db, run, Row(logs=[_log("a"), _log("b")]), before=0)
+
+    assert outcome == "flagged_for_analyst"
+    assert queued == []
+    assert db.commits == 0
+    assert run.result_json == {"ai_report": {"report_markdown": "first pass"}}
+
+
+def test_the_superseded_verdict_is_kept_before_the_task_is_queued(monkeypatch):
+    """**The defect that enabling this would otherwise have introduced.**
+
+    `_maybe_reanalyse` used to call `run_alert_body_investigation_task.delay`
+    directly, skipping `alert_reanalysis.stage` — the helper the analyst's
+    button uses to keep the verdict being replaced. With the flag off that
+    path almost never ran; with it on it runs ~44 times a day, and every one
+    would have overwritten a verdict with no record that another had existed.
+
+    Order matters and is asserted: the worker rebuilds `result_json` from this
+    payload, so staging after the queue would write history the rebuild has
+    already stepped over.
+    """
+    task, queued = _reanalysis_harness(monkeypatch)
+    db = _DB()
+    run = _Run({
+        "ai_report": {"report_markdown": "the first verdict"},
+        "summary": {"overall_verdict": "benign", "highest_risk_score": 12},
+    })
+
+    task._maybe_reanalyse(db, run, Row(logs=[_log("a"), _log("b")]), before=0)
+
+    history = run.result_json["previous_analyses"]
+    assert len(history) == 1
+    assert history[0]["report_markdown"] == "the first verdict"
+    assert history[0]["verdict"] == "benign"
+    assert history[0]["by"] == "window-complete"
+    assert "2 events that the first analysis never saw" in history[0]["reason"]
+    # Queued only after the history was committed.
+    assert db.commits == 1
+    assert queued, "the re-analysis was never queued"
+
+
+def test_the_run_goes_back_to_queued_so_the_ui_does_not_show_it_finished(monkeypatch):
+    task, _ = _reanalysis_harness(monkeypatch)
+    db, run = _DB(), _Run({"ai_report": {}})
+    assert run.status == "completed"
+
+    task._maybe_reanalyse(db, run, Row(logs=[_log("a")]), before=0)
+
+    assert run.status == "queued"
+    assert run in db.added
+
+
+def test_one_late_event_reads_as_singular(monkeypatch):
+    """A cosmetic check with a real purpose: the reason text is stored on the
+    run and shown to an analyst, so "1 events" is a defect they see."""
+    task, _ = _reanalysis_harness(monkeypatch)
+    db, run = _DB(), _Run({"ai_report": {}})
+
+    task._maybe_reanalyse(db, run, Row(logs=[_log("a")]), before=0)
+
+    assert "1 event that the first analysis never saw" in (
+        run.result_json["previous_analyses"][0]["reason"]
+    )
 
 
 def test_a_run_given_a_tenant_after_it_failed_becomes_retryable():
@@ -428,3 +535,21 @@ def test_repeated_failures_reach_the_terminal_state():
     out = store.record_attempt(FakeDB(), row, failed)
     assert out.status == "failed"
     assert out.next_attempt_at is None, "and the scheduled follow-up stops"
+
+
+def test_the_shipped_default_is_to_re_analyse():
+    """**The change itself, which the tests above do not defend.**
+
+    Every other test here injects the flag through a `Settings` subclass, so
+    reverting `app.config` to the old `False` passed all of them — the
+    behaviour was covered and the decision was not. This reads the real
+    settings object.
+
+    Flipped 2026-12-18 on measurement: verdicts saw a pooled 75.9% of the
+    events their window eventually held, 1,332 of 2,031 were written before
+    it closed, and the old default's stated premise ("thousands of alerts a
+    day") was 74.
+    """
+    from app.config import get_settings
+
+    assert get_settings().alert_log_reanalyse_on_complete is True

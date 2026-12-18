@@ -319,3 +319,39 @@ def test_the_platform_still_declares_it_changed_nothing() -> None:
     """
     detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
     assert "this platform executed nothing and changed nothing" in detailed
+
+
+def test_paths_must_be_copied_character_for_character() -> None:
+    """GPT-6-sol wrote `HKLMSOFTWAREWOW6432NodeMicrosoftAMSIProviders\\{GUID}`.
+
+    Measured on the live re-run of the AMSI alert: the alert body carried
+    `TargetObject: HKLM\\SOFTWARE\\...\\Providers\\{GUID}` with all six
+    separators, our boundary round-trip is the identity on that exact string
+    (proved in `test_alert_body_outbound_boundary`), and the pre-restore copy
+    of the report is mangled identically to the restored one — so the model
+    dropped them, not us. A registry key without its separators cannot be
+    pasted into a console or searched for; it names nothing.
+
+    Section 2 is where this bites, because the detailed format is the first
+    one to ask for a table of verbatim alert values. The concise format never
+    quoted a path, which is why this surfaced only now.
+    """
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    assert "character for character" in detailed
+    assert "six backslashes" in detailed
+    # The rule has to SHOW the shape, not just describe it, and the example
+    # must itself be intact — a mangled example teaches the mangling.
+    assert r"HKLM\SOFTWARE\WOW6432Node\Microsoft\AMSI\Providers" in detailed
+    assert r"C:\Program Files\Vendor\service.exe" in detailed
+    assert "HKLMSOFTWAREWOW6432Node" in detailed, "the counter-example is missing"
+    # The specific model behaviour being corrected. Matched on a fragment that
+    # does not straddle the prompt's line wrap — the full sentence breaks after
+    # "escape", and an assertion written across that break fails on a prompt
+    # that is perfectly correct.
+    assert "Do not treat a backslash as an escape" in detailed
+    assert "never write it with the separators missing" in detailed
+
+
+def test_the_verbatim_rule_stays_out_of_the_concise_prompt() -> None:
+    """The ticket body quotes no paths, so it pays nothing for this."""
+    assert "character for character" not in prompt_service.ALERT_ANALYSIS_SYSTEM_PROMPT

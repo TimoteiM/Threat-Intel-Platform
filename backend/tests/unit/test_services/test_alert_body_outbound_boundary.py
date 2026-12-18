@@ -474,3 +474,56 @@ def test_the_history_block_sits_after_the_evidence():
     """
     sent = _sent_with_history(_body(), boundary=_boundary(), history=HISTORY)
     assert sent.index(NON_IDENTIFIER) < sent.index("THIS DETECTION'S OWN HISTORY")
+
+
+# ── path fidelity on the way back ───────────────────────────────────────────
+
+def test_the_returned_report_has_its_path_separators_repaired(monkeypatch):
+    """The seam. `report_path_fidelity` is unit-tested on its own; this is
+    about whether anything calls it on the report a run actually stores.
+
+    Asked the model first: the detailed prompt carries a character-for-
+    character rule naming both the right and the wrong shape, and the next
+    live run produced one mangled key and four mangled paths anyway.
+    """
+    key = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\AMSI\Providers\{0109FB5F-BE4B-4B37-B5B4-3C360A0EE40B}"
+    body = f"Alert: tampering\nTargetObject: {key}\n"
+    mangled = r"the key `HKLMSOFTWAREWOW6432NodeMicrosoftAMSIProviders\{0109FB5F-BE4B-4B37-B5B4-3C360A0EE40B}` went"
+
+    async def _capture(session_factory, *, entry_text, title, model, boundary, **rest):
+        return {"status": "completed", "report_markdown": mangled}
+
+    original = ai._run_assistant
+    ai._run_assistant = _capture
+    try:
+        report = ai.run_alert_body_ai_analysis(
+            alert_body=body, title="probe", boundary=_boundary(),
+        )
+    finally:
+        ai._run_assistant = original
+
+    assert key in report["report_markdown"], "the separators were not restored"
+    assert "HKLMSOFTWARE" not in report["report_markdown"]
+    # Counted, so the correction is visible rather than silent.
+    assert report["paths_repaired"] == 1
+
+
+def test_a_report_the_model_got_right_is_not_reported_as_repaired(monkeypatch):
+    """The control: the count has to mean something."""
+    key = r"HKLM\SOFTWARE\WOW6432Node\Microsoft\AMSI\Providers\{0109FB5F-BE4B-4B37-B5B4-3C360A0EE40B}"
+    body = f"TargetObject: {key}\n"
+
+    async def _capture(session_factory, *, entry_text, title, model, boundary, **rest):
+        return {"status": "completed", "report_markdown": f"the key `{key}` went"}
+
+    original = ai._run_assistant
+    ai._run_assistant = _capture
+    try:
+        report = ai.run_alert_body_ai_analysis(
+            alert_body=body, title="probe", boundary=_boundary(),
+        )
+    finally:
+        ai._run_assistant = original
+
+    assert report["paths_repaired"] == 0
+    assert key in report["report_markdown"]
