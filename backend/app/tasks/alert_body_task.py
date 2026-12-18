@@ -152,6 +152,13 @@ def run_alert_body_investigation_task(
             # contributed to no verdict at all.
             tenant_id=run.tenant_id,
             ai_purpose=_ai_purpose_of(run),
+            # Which detection fired, read off the stored row rather than
+            # re-derived from the body. The history lookup groups by these two
+            # columns, so taking them from anywhere else would be a second
+            # parser whose disagreements with this one are silent — the
+            # lookup would return rows for a key the run is not filed under.
+            detection_rule_id=run.detection_rule_id,
+            detection_name=run.detection_name,
         )
         summary = payload.get("summary") or {}
         # The sender's own reference travels with the run, so their callback and

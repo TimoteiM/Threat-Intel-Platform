@@ -39,6 +39,7 @@ from app.collectors.registry import get_collector, get_collectors_for_type
 from app.config import get_settings
 from app.services.alert_body_ai_service import run_alert_body_ai_analysis
 from app.services.opencti_hygiene import is_hygiene_match
+from app.services import alert_detection_history
 from app.services.alert_indicator_summary_service import build_analysis_digest, build_indicator_summary
 from app.services.alert_finding_builder import build_indicator_findings
 from app.services.alert_ioc_extraction_service import (
@@ -177,6 +178,12 @@ def run_alert_body_investigation(
     #: platform-wide collectors only — which is the state every run was in
     #: before this was threaded through.
     tenant_id: str | None = None,
+    #: Which detection produced this alert, as the run row records it. Used
+    #: only to look up what this platform already concluded about the same
+    #: detection for the same customer — see `alert_detection_history`. Both
+    #: optional: a run that carries neither simply gets no history block.
+    detection_rule_id: str | None = None,
+    detection_name: str | None = None,
 ) -> dict[str, Any]:
     """
     Extract indicators from `alert_body` and investigate each one.
@@ -367,6 +374,25 @@ def run_alert_body_investigation(
         boundary=log_boundary,
     )
 
+    # What this platform already concluded about the same detection for the
+    # same customer. Built here rather than inside the AI service because the
+    # count is worth recording whether or not the analysis runs: it is a
+    # statement about the run, and a report that says "benign, as the other
+    # 105 were" needs the 105 stored next to it to be auditable.
+    detection_history: dict[str, Any] = {}
+    detection_history_digest = ""
+    if detection_rule_id or detection_name:
+        detection_history = alert_detection_history.counts_sync(
+            rule_id=detection_rule_id,
+            detection_name=detection_name,
+            tenant_id=tenant_id,
+            # This run is already in the table by the time the worker gets
+            # here, and a base rate that includes the alert it is being used
+            # to judge is circular.
+            exclude_run_id=run_id,
+        )
+        detection_history_digest = alert_detection_history.digest(detection_history)
+
     if run_ai:
         try:
             ai_report = run_alert_body_ai_analysis(
@@ -386,10 +412,20 @@ def run_alert_body_investigation(
                     {"overall_verdict": _provisional_verdict(reports, event_reports)},
                 ),
                 log_context_digest=log_digest,
+                detection_history_digest=detection_history_digest,
             )
             if isinstance(ai_report, dict):
                 # What was sent, recorded next to what came back.
                 ai_report["log_selection"] = log_selection
+                # Including whether the base rate reached the model at all.
+                # `sent` is the distinction that matters: a history of 0 runs
+                # and a history nobody looked up both produce no block, and
+                # storing only the counts would make those two the same bytes.
+                ai_report["detection_history"] = {
+                    **detection_history,
+                    "sent": bool(detection_history_digest),
+                    "looked_up": bool(detection_rule_id or detection_name),
+                }
                 # Detokenise once, here. The model reasoned over placeholders
                 # and will have cited them; the analyst reads names. This is
                 # the only place in this path where a token becomes a value,

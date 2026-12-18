@@ -85,6 +85,9 @@ def run_alert_body_ai_analysis(
     schema_version: str = "1.0",
     findings_digest: str | None = None,
     log_context_digest: str | None = None,
+    #: What this platform already concluded about the same detection for the
+    #: same customer, as a base rate. Built by `alert_detection_history`.
+    detection_history_digest: str | None = None,
 ) -> dict[str, Any]:
     """
     Analyse the alert body with the AI assistant. Never raises — a failed
@@ -111,6 +114,7 @@ def run_alert_body_ai_analysis(
                 purpose=purpose,
                 findings_digest=findings_digest,
                 log_context_digest=log_context_digest,
+                detection_history_digest=detection_history_digest,
                 boundary=boundary,
             )
         )
@@ -166,6 +170,7 @@ async def _analyse(
     purpose: str | None = None,
     findings_digest: str | None = None,
     log_context_digest: str | None = None,
+    detection_history_digest: str | None = None,
     boundary: Any = None,
 ) -> dict[str, Any]:
     # **The sender's provenance declaration goes in front of the evidence.**
@@ -189,6 +194,14 @@ async def _analyse(
     # this join is the last point before the request is constructed.
     if (log_context_digest or "").strip():
         entry_text = f"{entry_text}\n\n{log_context_digest.strip()}"
+    # What this platform already concluded about this same detection. It goes
+    # AFTER the evidence on purpose: it is the weakest thing in the prompt and
+    # the easiest to over-trust, so the model meets this alert's own facts
+    # first and the base rate second. It carries counts and verdict names
+    # only, no identifiers — but it joins before the boundary like everything
+    # else, because a path with one exception is a path nobody can check.
+    if (detection_history_digest or "").strip():
+        entry_text = f"{entry_text}\n\n{detection_history_digest.strip()}"
 
     # **The boundary, over the whole join, and this is the only place it
     # happens on this path.** After this line nothing downstream has access

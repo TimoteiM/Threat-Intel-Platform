@@ -91,6 +91,23 @@ an attack chain:
   name containing "Generic", "Heur", "Suspicious" or a vendor catch-all, matched
   against a recognisable OS update, signed system binary or known vendor
   installer, is a classic false-positive shape.
+- An endpoint security product maintaining its OWN registration — the service
+  binary of an EDR or AV (CrowdStrike `CSFalconService.exe`, Microsoft Defender
+  `MsMpEng.exe` and `MsSense.exe`, SentinelOne `SentinelAgent.exe`, and the
+  equivalents for other vendors) creating or deleting its own AMSI provider
+  entry under `HKLM\\SOFTWARE\\Microsoft\\AMSI\\Providers` (or the WOW6432Node
+  path), or its own COM CLSID registration, is sensor installation, upgrade,
+  repair or a prevention-policy change that turns script scanning on or off.
+  Say which product it is and which of those it looks like.
+
+  **The inversion is the real finding, and the two look identical in the
+  registry.** The same key being removed by anything that is not the owning
+  product — an unsigned binary, a script interpreter, a process running from a
+  user-writable path, or one vendor's binary removing another vendor's
+  provider — is T1562.001 Impair Defenses, which is the technique this class of
+  rule exists to catch. Decide which case you are looking at from the writing
+  process's identity, path and signature, and state that reasoning. Never
+  settle it on the key alone.
 
 Naming one of these is not a reason to skip the alert. State what triggered it,
 what it means, and the benign verdict with its reasoning.

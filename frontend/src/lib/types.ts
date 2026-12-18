@@ -1893,6 +1893,29 @@ export interface AlertAIReport {
     /** How many secrets of each class were replaced, one-way. */
     secrets_redacted?: Record<string, number>;
   };
+
+  /**
+   * What this platform had already concluded about the same detection for the
+   * same customer, as a base rate.
+   *
+   * `looked_up` and `sent` are separate on purpose: a detection with no
+   * history and a run that could not be keyed to a detection at all both
+   * produce no block, and without these two flags the UI would have to
+   * present them identically — as "this detection has never fired before",
+   * which is a claim about the estate that nobody made.
+   */
+  detection_history?: {
+    looked_up?: boolean;
+    sent?: boolean;
+    runs?: number;
+    days?: number;
+    verdicts?: Record<string, number>;
+    last_seen?: string | null;
+    tenant_scoped?: boolean;
+    /** The customer's own verdict mix over the same window, for comparison. */
+    baseline_runs?: number;
+    baseline_verdicts?: Record<string, number>;
+  };
 }
 
 /** What the collectors actually found, one line per indicator. */

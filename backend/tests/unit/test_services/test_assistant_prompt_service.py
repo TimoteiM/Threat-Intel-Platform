@@ -274,3 +274,48 @@ def test_the_detailed_format_asks_for_nothing_the_platform_cannot_supply() -> No
     detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
     for absent in ("Hypotheses tested", "evidence ledger", "ROUNDS", "the critic"):
         assert absent not in detailed, f"{absent} has no stage behind it here"
+
+
+def test_a_next_step_must_be_answered_before_it_is_written() -> None:
+    """The user's complaint, in one rule.
+
+    The report listed "ask the endpoint security owner whether this process
+    was expected to do this" and "check subsequent registry records" as work
+    for the analyst. The first is answerable from the model's own knowledge of
+    how an EDR behaves; the second was answerable from a detection history the
+    platform already held. A step is only a step if nothing in the report and
+    nothing the model knows settles it.
+    """
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    assert "only things this report has not already settled" in detailed
+    assert "Before you write a step, answer it" in detailed
+    # The specific class of question that was being handed back.
+    assert "is this process expected to do this" in detailed
+    assert "handing it back unanswered is the report failing to do its job" in detailed
+    # And the closing of the other half: re-reading this report is not a step.
+    assert "re-read evidence that is already in this report is not a step" in detailed
+
+
+def test_a_genuine_question_for_a_person_still_has_a_place() -> None:
+    """The rule above must not delete the section.
+
+    Some answers really do live with a person — whether a change was intended,
+    whether a user ran something. Those belong here, with the role named and
+    the meaning of each answer stated, or the analyst is left to guess what
+    they would do with a yes.
+    """
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    assert "## 9. Recommended next steps" in detailed
+    assert "truly depends" in detailed
+    assert "name" in detailed and "the exact question to ask them" in detailed
+    assert "what each possible answer would mean" in detailed
+
+
+def test_the_platform_still_declares_it_changed_nothing() -> None:
+    """Pre-existing and load-bearing: this platform executes nothing.
+
+    Re-asserted because section 9 was rewritten around it and the sentence sat
+    in the middle of the replaced text.
+    """
+    detailed = prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
+    assert "this platform executed nothing and changed nothing" in detailed

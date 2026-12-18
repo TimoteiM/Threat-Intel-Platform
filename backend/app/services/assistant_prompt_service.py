@@ -215,8 +215,19 @@ is never evidence that the activity is benign. If nothing material is missing, s
 settles the question and why.
 
 ## 9. Recommended next steps
-A short numbered list for the analyst. Say plainly that this platform executed nothing and changed
-nothing. Where the answer depends on a person, name the question to ask them.
+A short numbered list for the analyst, and **only things this report has not already settled**.
+
+Before you write a step, answer it. If the evidence in front of you answers it, the answer belongs
+in the section it is about and the step does not exist. If your own knowledge of how a product or
+an operating system behaves answers it, say the answer, with the reasoning that makes it apply to
+this alert — "is this process expected to do this" is a question you can usually answer, and
+handing it back unanswered is the report failing to do its job. Only a question whose answer is
+genuinely absent from both belongs here.
+
+Say plainly that this platform executed nothing and changed nothing. Where the answer truly depends
+on a person — an owner confirming an intended change, a user confirming they ran something — name
+the person's role and the exact question to ask them, and say what each possible answer would mean.
+A step asking someone to re-read evidence that is already in this report is not a step.
 
 ## SOC Resolution:
 

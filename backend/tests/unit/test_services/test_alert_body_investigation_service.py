@@ -738,3 +738,105 @@ def test_an_alert_whose_indicators_were_all_excluded_still_gets_its_narrative(mo
     # And the model is told why nothing was collected, so the narrative cannot
     # describe our own domain as an indicator no source had heard of.
     assert "on the exclusion list" in captured["digest"]
+
+
+# ── the detection-history base rate ──────────────────────────────────────────
+#
+# `alert_detection_history` owns the counts and the wording;
+# `test_alert_body_outbound_boundary` owns the join into the prompt. This
+# covers the gap between them: that this service looks the history up at all,
+# hands it on, and records what it sent.
+
+
+def _ai_capture(monkeypatch):
+    """Replace the AI call with a probe that keeps its keyword arguments."""
+    seen: dict = {}
+
+    def fake(**kwargs):
+        seen.update(kwargs)
+        return {"status": "completed", "report_markdown": "stub"}
+
+    monkeypatch.setattr(svc, "run_alert_body_ai_analysis", fake)
+    return seen
+
+
+def test_the_detection_history_is_looked_up_and_handed_to_the_analysis(monkeypatch):
+    """The seam between this service and the AI service.
+
+    Four keywords have to line up across two modules for a base rate to reach
+    a model, and a dropped one fails silently: the report is still produced,
+    still reads well, and simply asks the analyst a question the platform
+    could have answered. That is the defect this whole change exists to fix,
+    so it is asserted at the boundary rather than inferred from either side.
+    """
+    seen = _ai_capture(monkeypatch)
+    monkeypatch.setattr(
+        svc.alert_detection_history, "counts_sync",
+        lambda **kwargs: {"runs": 108, "verdicts": {"benign": 104, "suspicious": 4},
+                          "days": 90, "baseline_runs": 0, "baseline_verdicts": {}},
+    )
+
+    payload = svc.run_alert_body_investigation(
+        alert_body="AMSI provider registration deleted", run_id="hist-run",
+        requested_collectors=[], run_ai=True,
+        tenant_id="c00", detection_rule_id="103515", detection_name="AMSI",
+    )
+
+    assert "108 other time(s)" in (seen.get("detection_history_digest") or "")
+    # And what was sent is recorded beside what came back, so a report that
+    # leans on the history is auditable rather than merely plausible.
+    recorded = (payload.get("ai_report") or {}).get("detection_history") or {}
+    assert recorded.get("sent") is True
+    assert recorded.get("looked_up") is True
+    assert recorded.get("runs") == 108
+
+
+def test_the_lookup_is_pinned_to_the_run_and_the_tenant(monkeypatch):
+    """Including excluding this run: a rate containing the alert it judges is
+    circular, and the row is already in the table by the time a worker runs.
+    """
+    _ai_capture(monkeypatch)
+    asked: dict = {}
+
+    def spy(**kwargs):
+        asked.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(svc.alert_detection_history, "counts_sync", spy)
+
+    svc.run_alert_body_investigation(
+        alert_body="AMSI provider registration deleted", run_id="hist-run",
+        requested_collectors=[], run_ai=True,
+        tenant_id="c00", detection_rule_id="103515", detection_name="AMSI",
+    )
+
+    assert asked["tenant_id"] == "c00"
+    assert asked["exclude_run_id"] == "hist-run"
+    assert asked["rule_id"] == "103515"
+    assert asked["detection_name"] == "AMSI"
+
+
+def test_a_run_that_names_no_detection_asks_nothing_and_says_so(monkeypatch):
+    """`looked_up: False` is the distinction worth storing.
+
+    "No history" and "nobody looked" produce the same empty digest, so if the
+    record kept only the counts the two would be the same bytes — and a later
+    reader would take a run that could not be keyed as a detection that had
+    never fired before.
+    """
+    seen = _ai_capture(monkeypatch)
+
+    def explode(**kwargs):  # pragma: no cover - must not run
+        raise AssertionError("a keyless run performed a history lookup")
+
+    monkeypatch.setattr(svc.alert_detection_history, "counts_sync", explode)
+
+    payload = svc.run_alert_body_investigation(
+        alert_body="something with no detection id", run_id="nokey-run",
+        requested_collectors=[], run_ai=True, tenant_id="c00",
+    )
+
+    assert not (seen.get("detection_history_digest") or "")
+    recorded = (payload.get("ai_report") or {}).get("detection_history") or {}
+    assert recorded.get("looked_up") is False
+    assert recorded.get("sent") is False

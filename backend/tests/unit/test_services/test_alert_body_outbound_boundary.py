@@ -358,3 +358,119 @@ def test_the_boundary_is_applied_at_add_entry_for_every_caller():
     assert "token_map_json=dict(boundary.token_map)" in source, (
         "the boundary map is not persisted, so the restore cannot resolve it"
     )
+
+
+# ── the detection-history block ──────────────────────────────────────────────
+#
+# A base rate about the alert's own detection. It joins the prompt here like
+# every other digest, and these tests are about the join rather than the
+# counts: `test_alert_detection_history` owns what the block says, this file
+# owns whether it arrives and whether it arrives protected.
+
+
+def _sent_with_history(body: str, *, boundary, history: str) -> str:
+    """The text handed to `AssistantService`, with a history block supplied."""
+    captured = {}
+
+    async def _capture(session_factory, *, entry_text, title, model, boundary, **rest):
+        captured["text"] = entry_text
+        return {}
+
+    original = ai._run_assistant
+    ai._run_assistant = _capture
+    try:
+        ai.run_alert_body_ai_analysis(
+            alert_body=body, title="probe", boundary=boundary,
+            detection_history_digest=history,
+        )
+    finally:
+        ai._run_assistant = original
+    return captured["text"]
+
+
+HISTORY = (
+    "=== THIS DETECTION'S OWN HISTORY ON THIS CUSTOMER'S ESTATE ===\n"
+    "Investigated 108 other time(s): 104 benign, 4 suspicious.\n"
+    "This is a BASE RATE."
+)
+
+
+def test_the_detection_history_reaches_the_assistant():
+    """The seam, not the halves.
+
+    `alert_detection_history.digest` returning a good string proves nothing
+    about whether a model ever reads it: the parameter has to be threaded
+    through `run_alert_body_ai_analysis` and `_analyse` and joined into
+    `entry_text`. Four layers, every one of which can silently drop a
+    keyword — so the assertion is made at the wire.
+    """
+    sent = _sent_with_history(_body(), boundary=_boundary(), history=HISTORY)
+    assert "THIS DETECTION'S OWN HISTORY" in sent
+    assert "104 benign, 4 suspicious" in sent
+    assert "BASE RATE" in sent
+    # The control: the alert itself still arrived, so this is an addition and
+    # not a replacement.
+    assert NON_IDENTIFIER in sent
+
+
+def test_no_history_block_means_no_heading_and_no_empty_section():
+    """An absent base rate is absent, not an empty one announced.
+
+    A heading over nothing reads to the model as "this detection has no
+    history", which is a claim about the estate that no query supports.
+    """
+    for empty in ("", "   ", None):
+        sent = _sent_with_history(_body(), boundary=_boundary(), history=empty)
+        assert "THIS DETECTION'S OWN HISTORY" not in sent
+        assert NON_IDENTIFIER in sent
+
+
+def test_the_history_block_passes_through_the_boundary_like_everything_else():
+    """One protected path, with no exception carved out for this digest.
+
+    The block this platform builds carries counts and verdict names only, so
+    in practice there is nothing in it to redact — which is exactly why it
+    would be easy to join it after the boundary and never notice. So the
+    exception is tested against rather than reasoned about: a secret placed
+    inside the block comes out redacted, which it can only do if the block
+    was joined before `protect_outbound` ran.
+
+    **The identifier half of the boundary is key-anchored and does not cover
+    prose.** `password=` is a key, so the secret sweep finds it; a hostname
+    written as "Most recent on ZZSENTHOST01" is matched by no field pattern
+    and reaches the model intact — measured here, not assumed. That is a
+    property of the extractor, not of this join, and it is why the digest is
+    built from counts rather than from anything an identifier could travel
+    in. `test_the_digest_never_carries_the_detection_name` is the other half
+    of that guarantee.
+    """
+    poisoned = f"{HISTORY}\nMost recent, password={SENT_SECRET}."
+    sent = _sent_with_history(_body(), boundary=_boundary(), history=poisoned)
+    assert "THIS DETECTION'S OWN HISTORY" in sent, "the block did not arrive at all"
+    assert SENT_SECRET not in sent, "a secret in the history block reached the model"
+    assert "<SECRET:password:" in sent, "the redaction did not run over the block"
+
+
+def test_a_bare_hostname_in_prose_is_not_tokenised_and_that_is_known():
+    """The dangerous-direction control for the test above.
+
+    Written because the first version of that test asserted a host *would* be
+    tokenised, passed in review and failed on the wire. Pinning the real
+    behaviour stops the next author assuming the guarantee is wider than it
+    is: anything built for this prompt must keep identifiers out by
+    construction, because the boundary will not catch them in free text.
+    """
+    prose = f"{HISTORY}\nMost recent on {SENT_HOST_SINGLE}."
+    sent = _sent_with_history(_body(), boundary=_boundary(), history=prose)
+    assert SENT_HOST_SINGLE in sent
+
+
+def test_the_history_block_sits_after_the_evidence():
+    """Order is deliberate: the alert's own facts first, the base rate last.
+
+    It is the weakest thing in the prompt and the easiest to over-trust. A
+    model that meets "104 of 108 benign" before it reads the alert is being
+    primed to agree with it.
+    """
+    sent = _sent_with_history(_body(), boundary=_boundary(), history=HISTORY)
+    assert sent.index(NON_IDENTIFIER) < sent.index("THIS DETECTION'S OWN HISTORY")

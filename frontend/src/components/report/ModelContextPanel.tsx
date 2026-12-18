@@ -72,9 +72,65 @@ function classCounts(counts: Record<string, number> | undefined): string {
     .join(", ");
 }
 
+/**
+ * The base rate for this detection, in words, or null when there is none to
+ * state.
+ *
+ * Three outcomes, kept apart: nobody could look (the run names no detection),
+ * somebody looked and found nothing, and somebody looked and found history.
+ * Collapsing the first two into "no prior investigations" would report a
+ * missing key as a quiet estate.
+ */
+export function baseRate(
+  history: AlertAIReport["detection_history"],
+): { headline: string; detail: string | null } | null {
+  if (!history) return null;
+  if (!history.looked_up) {
+    return {
+      headline: "not looked up",
+      detail:
+        "This alert does not name a detection rule, so there was nothing to " +
+        "count prior investigations of. That is a gap in the alert, not a " +
+        "statement that this detection is new.",
+    };
+  }
+  const runs = history.runs ?? 0;
+  const days = history.days ?? 90;
+  if (runs <= 0) {
+    return {
+      headline: "none in window",
+      detail:
+        `This customer has no other completed investigation of this same ` +
+        `detection in the last ${days} days, so no base rate was sent.`,
+    };
+  }
+  const mix = classCounts(history.verdicts);
+  const benign = history.verdicts?.benign ?? 0;
+  const baseRuns = history.baseline_runs ?? 0;
+  const baseBenign = history.baseline_verdicts?.benign ?? 0;
+  const share = runs > 0 ? (100 * benign) / runs : null;
+  const estate = baseRuns > 0 ? (100 * baseBenign) / baseRuns : null;
+  const comparison =
+    share !== null && estate !== null
+      ? ` That is ${share.toFixed(1)}% benign against ${estate.toFixed(1)}% ` +
+        `across every detection on this estate in the same window, so the ` +
+        `proportion can be read against something.`
+      : "";
+  return {
+    headline: `${runs} prior`,
+    detail:
+      `The model was told how this same detection has been concluded here ` +
+      `before, over ${days} days and for this customer only: ${mix}.` +
+      comparison +
+      ` It was given this as a base rate, labelled as one — not as a verdict ` +
+      `on this alert.`,
+  };
+}
+
 export default function ModelContextPanel({ report }: { report: AlertAIReport }) {
   const selection = report.log_selection;
   const sanitization = report.sanitization_summary || {};
+  const rate = baseRate(report.detection_history);
 
   // `tokens_unresolved` is a list of strings in a map that is otherwise
   // numbers, so it is read defensively rather than cast.
@@ -204,6 +260,13 @@ export default function ModelContextPanel({ report }: { report: AlertAIReport })
           {secrets ? `; ${secrets} replaced with one-way secret markers` : ""}.
           The model reasoned over the placeholders; the values were put back in
           the report above.
+        </Line>
+      )}
+
+      {rate && (
+        <Line>
+          <strong>This detection&rsquo;s own history: {rate.headline}.</strong>{" "}
+          {rate.detail}
         </Line>
       )}
 

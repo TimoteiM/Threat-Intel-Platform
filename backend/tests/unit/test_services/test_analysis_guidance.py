@@ -183,3 +183,55 @@ def test_public_ip_never_appears_without_identity_or_role():
     # When a role may stand in, and the limit on inferring one.
     assert "name the role in prose instead of printing the card" in block
     assert "do not infer a role the enrichment does not support" in block
+
+
+# ── a product maintaining its own registration ───────────────────────────────
+
+def test_an_edr_maintaining_its_own_amsi_registration_is_a_known_shape():
+    """The question the report handed back instead of answering.
+
+    A CrowdStrike sensor deleting its own AMSI provider key is a routine
+    consequence of an uninstall, an upgrade or a prevention-policy change, and
+    a model that knows this can say so from the alert alone — no log context,
+    no analyst, no callback. This platform had investigated the same detection
+    108 times before asking a human whether it was expected.
+    """
+    block = _flat(g.KNOWN_BENIGN_PATTERNS)
+    assert "endpoint security product maintaining its own registration" in block
+    assert "csfalconservice.exe" in block
+    assert "amsi" in block and "providers" in block
+    assert "wow6432node" in block
+    # Named by behaviour, not only by one vendor's binary, or the rule covers
+    # exactly one product.
+    for vendor_binary in ("msmpeng.exe", "mssense.exe", "sentinelagent.exe"):
+        assert vendor_binary in block
+
+
+def test_the_benign_shape_is_stated_with_its_inversion_attached():
+    """**The dangerous direction.**
+
+    Deleting a key under `AMSI\\Providers` is T1562.001, and the benign case
+    and the attack produce the same registry record. A guidance bullet that
+    taught only the benign half would turn this platform into one that closes
+    the real thing — so the inversion is not a separate rule that could be
+    dropped independently, it is part of the same bullet.
+    """
+    block = _flat(g.KNOWN_BENIGN_PATTERNS)
+    assert "t1562.001" in block
+    assert "the inversion is the real finding" in block
+    # What actually separates them, named — otherwise the warning is unactionable.
+    assert "unsigned binary" in block
+    assert "user-writable path" in block
+    assert "one vendor's binary removing another vendor's provider" in block
+    assert "never settle it on the key alone" in block
+
+
+def test_naming_a_benign_shape_never_licenses_skipping_the_alert():
+    """Pre-existing rule, re-asserted because a new bullet sits under it.
+
+    The bullet above is the strongest "this is probably fine" statement in the
+    file, which makes it the one most likely to be read as permission to stop.
+    """
+    block = _flat(g.KNOWN_BENIGN_PATTERNS)
+    assert "naming one of these is not a reason to skip the alert" in block
+    assert "state what triggered it" in block
