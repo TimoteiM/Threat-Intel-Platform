@@ -231,8 +231,17 @@ def _complete(system: str, user: str, *, model: str | None) -> str:
     from app.config import get_settings
     from app.services.provider_usage_metrics import record_provider_request
 
+    from app.services import ai_model_registry
+
     settings = get_settings()
-    chosen = (model or settings.openai_model or "").strip()
+    # An explicit `model` from the caller still wins. Otherwise the job's
+    # assignment decides — and because the OpenAI branch below already declines
+    # a `claude-` id, choosing Anthropic here routes the call without any
+    # further branching.
+    choice = ai_model_registry.resolve_sync("attack_mapping", settings)
+    if choice.reason:
+        logger.warning("ATT&CK model choice not honoured: %s", choice.reason)
+    chosen = (model or choice.model or settings.openai_model or "").strip()
 
     if settings.openai_api_key and not chosen.startswith("claude-"):
         try:
@@ -263,7 +272,14 @@ def _complete(system: str, user: str, *, model: str | None) -> str:
         client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
         record_provider_request("anthropic", scope="attack_assessment")
         message = client.messages.create(
-            model=settings.anthropic_model,
+            # The assigned id when this job is pinned to Anthropic, so the
+            # chosen model is used on the path that actually runs it; the
+            # deployment-wide value when Anthropic is only the fallback.
+            model=(
+                choice.model
+                if choice.vendor == "anthropic" and choice.model
+                else settings.anthropic_model
+            ),
             max_tokens=1024,
             system=system,
             messages=[{"role": "user", "content": user}],

@@ -83,9 +83,19 @@ def detect_sensitive_forms_in_screenshots(
             "error": "No valid screenshots",
         }
 
+    # The model assigned to this job. Vendor is fixed to OpenAI — the registry
+    # records that as `supported_vendors`, so Settings never offers another —
+    # but which OpenAI model reads the screenshots is a real choice, and a
+    # vision-capable id is not the same as a cheap text one.
+    from app.services import ai_model_registry
+
+    chosen_model = ai_model_registry.resolve_sync(
+        "screenshot_form_detection", settings
+    ).model or str(getattr(settings, "openai_model", "") or "gpt-5.6-luna")
+
     try:
         response = OpenAI(api_key=api_key, timeout=30.0, max_retries=1).responses.parse(
-            model=str(getattr(settings, "openai_model", "") or "gpt-5.6-luna"),
+            model=chosen_model,
             instructions=_SYSTEM,
             input=[{"role": "user", "content": content}],
             text_format=ScreenshotFormResult,
@@ -93,9 +103,10 @@ def detect_sensitive_forms_in_screenshots(
             max_output_tokens=900,
             store=False,
         )
-        record_from_response(
-            "openai", str(getattr(settings, "openai_model", "") or "gpt-5.6-luna"), response
-        )
+        # Metered against the model that actually ran, not the deployment
+        # default: costing a call to the wrong model id is how a per-model
+        # spend table stops meaning anything.
+        record_from_response("openai", chosen_model, response)
         parsed = response.output_parsed
         if parsed is None:
             raise ValueError("Screenshot form detector returned no structured output")

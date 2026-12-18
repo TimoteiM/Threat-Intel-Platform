@@ -2546,3 +2546,71 @@ export function getInvestigationRecordByOrigin(surface: string, originId: string
     `/investigation-records/by-origin/${surface}/${encodeURIComponent(originId)}`,
   );
 }
+
+// --- which model answers which job ------------------------------------------
+
+export interface AIModelVendor {
+  key: string;
+  label: string;
+  /** The credential is set. There is no separate flag that could disagree. */
+  configured: boolean;
+  /** What a job gets when it names this vendor but pins no model. */
+  default_model: string;
+  key_env: string;
+  model_env: string;
+}
+
+export interface AIModelPurpose {
+  key: string;
+  label: string;
+  description: string;
+  call_site: string;
+  /** What is stored — null when nothing has been chosen for this job. Kept
+   *  separate from `effective` so the form can show the choice and the
+   *  consequence as the different things they are. */
+  assigned_vendor: string | null;
+  assigned_model: string | null;
+  effective: {
+    vendor: string;
+    model: string;
+    /** `assignment`, `env_default` or `builtin_default`. */
+    source: string;
+    /** Why a stored choice was not honoured — a selected vendor whose API key
+     *  has since been removed is not the same state as no choice at all. */
+    reason: string | null;
+  };
+  /** Whether this deployment can cost the effective model at all. */
+  priced: boolean;
+  /** Vendors this job can actually run on. */
+  vendors: string[];
+}
+
+export interface AIModelSettings {
+  vendors: AIModelVendor[];
+  purposes: AIModelPurpose[];
+  any_vendor_configured: boolean;
+}
+
+export function getAIModelSettings() {
+  return request<AIModelSettings>("/admin/ai-models");
+}
+
+/** Choose the vendor, and optionally the model, for one job. A blank or
+ *  omitted `model` means "this vendor's configured model". */
+export function setAIModelAssignment(
+  purpose: string,
+  body: { vendor: string; model?: string | null },
+) {
+  return request<{ purpose: string; effective: AIModelPurpose["effective"] }>(
+    `/admin/ai-models/${encodeURIComponent(purpose)}`,
+    { method: "PUT", body: JSON.stringify(body) },
+  );
+}
+
+/** Put one job back on the deployment default. */
+export function clearAIModelAssignment(purpose: string) {
+  return request<{ purpose: string; cleared: boolean }>(
+    `/admin/ai-models/${encodeURIComponent(purpose)}`,
+    { method: "DELETE" },
+  );
+}

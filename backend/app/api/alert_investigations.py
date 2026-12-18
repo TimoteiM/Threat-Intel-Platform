@@ -1013,6 +1013,17 @@ async def _create_alert_run(
             "source": "alert_body",
             "status": "queued",
             "external_ref": external_ref,
+            # Who submitted this: `user` for a signed-in analyst in the UI,
+            # `api_key` for another platform posting over the ingest routes.
+            # Recorded because the two are the same pipeline but not the same
+            # decision — one is high-volume and mostly noise, the other was
+            # chosen by a person — and nothing downstream could tell them
+            # apart, which is what made "a cheaper model for ingested alerts"
+            # unexpressible. Null where no identity reached the handler, which
+            # is the in-process path; absent is not the same as `api_key`.
+            "submitted_by_kind": (
+                str((identity or {}).get("kind") or "") or None
+            ),
             # Said out loud rather than left to be inferred: an analyst reading
             # a report on a 40 MB log needs to know which part of it was read.
             # Recorded so a silenced alert is visible rather than merely absent.

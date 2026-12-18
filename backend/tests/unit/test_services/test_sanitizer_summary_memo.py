@@ -151,7 +151,7 @@ def test_an_ordinary_prompt_is_not_refused():
 
     sent = {}
 
-    async def _capture(session_factory, *, entry_text, title, model, boundary):
+    async def _capture(session_factory, *, entry_text, title, model, boundary, **rest):
         sent["text"] = entry_text
         return {"report_markdown": "ok"}
 

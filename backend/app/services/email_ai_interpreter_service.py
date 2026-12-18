@@ -149,9 +149,26 @@ async def interpret_email_results_with_ai(
     )
 
     text = ""
-    primary_model = (settings.openai_model or PRIMARY_MODEL).strip() or PRIMARY_MODEL
-    fallback_model = (settings.anthropic_model or FALLBACK_MODEL).strip() or FALLBACK_MODEL
-    if settings.openai_api_key:
+    env_openai = (settings.openai_model or PRIMARY_MODEL).strip() or PRIMARY_MODEL
+    env_anthropic = (settings.anthropic_model or FALLBACK_MODEL).strip() or FALLBACK_MODEL
+
+    # The model assigned to email investigation decides which vendor is tried
+    # first; the other stays as a fallback so a provider outage does not take
+    # the feature with it. In a thread because the lookup is a blocking read
+    # and this is the event loop.
+    import asyncio as _asyncio
+
+    from app.services import ai_model_registry
+
+    choice = await _asyncio.to_thread(
+        ai_model_registry.resolve_sync, "email_interpretation", settings
+    )
+    prefer_anthropic = choice.vendor == "anthropic"
+    primary_model = env_openai if prefer_anthropic else choice.model
+    fallback_model = choice.model if prefer_anthropic else env_anthropic
+    if choice.reason:
+        logger.warning("Email AI model choice not honoured: %s", choice.reason)
+    if settings.openai_api_key and not prefer_anthropic:
         try:
             text = await _call_openai(
                 api_key=settings.openai_api_key,

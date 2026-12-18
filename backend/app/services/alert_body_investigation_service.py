@@ -163,6 +163,10 @@ def run_alert_body_investigation(
     persist_ip_lookup_history: bool = True,
     collector_timeout: int | None = None,
     ai_model: str | None = None,
+    #: Which job this is, for model selection: an alert that arrived over an
+    #: API key and one a signed-in analyst submitted are the same pipeline but
+    #: not the same decision, and only the caller knows which.
+    ai_purpose: str | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     reuse_prior_investigations: bool | None = None,
     prior_investigation_lookup: Callable[[list[tuple[str, str]]], dict[str, Any]] | None = None,
@@ -373,6 +377,7 @@ def run_alert_body_investigation(
                 alert_body=alert_body,
                 title=title or _fallback_title(alert_body),
                 context=context,
+                purpose=ai_purpose,
                 model=ai_model,
                 schema_version=ALERT_REPORT_SCHEMA_VERSION,
                 findings_digest=build_analysis_digest(

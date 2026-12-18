@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import logging
 import re
 from datetime import date, datetime, time, timedelta, timezone
@@ -319,7 +320,17 @@ class AssistantService:
     async def get_session(self, session_id: UUID) -> AssistantSession | None:
         return await self._get_session(session_id)
 
-    async def run_session(self, session_id: UUID, *, model: str | None = None) -> AssistantSession:
+    async def run_session(
+        self, session_id: UUID, *, model: str | None = None,
+        purpose: str | None = None,
+    ) -> AssistantSession:
+        """Analyse this session.
+
+        `purpose` names the job for model selection — the caller knows whether
+        this is an ingested alert or one an analyst submitted, and the session
+        row does not record which. Left unset it falls back to the mode, which
+        is the only thing this layer can tell on its own.
+        """
         assistant_session = await self._get_session(session_id)
         if assistant_session is None:
             raise ValueError(f"Assistant session {session_id} not found")
@@ -377,6 +388,14 @@ class AssistantService:
                 model=model,
                 system=system,
                 user_text=user_text,
+                # The mode is the fallback, not the answer: correlation is
+                # knowable here, but "ingested" versus "an analyst asked for
+                # this" is not, so the caller states it.
+                purpose=purpose or (
+                    "incident_correlation"
+                    if assistant_session.mode == "incident_correlation"
+                    else "alert_analysis_manual"
+                ),
             )
             # Strip AI-generated parenthetical expansions (e.g. "[IP_1] (10.0.0.1)")
             # before restoring tokens so the final report stays clean.
@@ -447,16 +466,43 @@ class AssistantService:
         )
         return result.scalar_one_or_none()
 
-    async def _call_with_fallback(self, *, model: str | None, system: str, user_text: str) -> str:
+    async def _call_with_fallback(
+        self, *, model: str | None, system: str, user_text: str,
+        purpose: str | None = None,
+    ) -> str:
+        """Call a model for this job, keeping the other vendor as a fallback.
+
+        `model` is an explicit per-call override and still bypasses everything,
+        including the fallback — that is what a caller naming one model means.
+        `purpose` is the softer instruction: it picks which vendor is tried
+        first and with which model, from the assignment made in Settings, and
+        leaves the other vendor in place to catch an outage.
+        """
         if model:
             if model.startswith("claude-"):
                 return await self._call_claude(model=model, system=system, user_text=user_text)
             return await self._call_openai(model=model, system=system, user_text=user_text)
 
-        primary_model = (getattr(self.settings, "openai_model", None) or PRIMARY_MODEL).strip()
-        fallback_model = (getattr(self.settings, "anthropic_model", None) or FALLBACK_MODEL).strip()
+        env_openai = (getattr(self.settings, "openai_model", None) or PRIMARY_MODEL).strip()
+        env_anthropic = (getattr(self.settings, "anthropic_model", None) or FALLBACK_MODEL).strip()
+        primary_model, fallback_model = env_openai, env_anthropic
+        prefer_anthropic = False
 
-        if self.settings.openai_api_key:
+        if purpose:
+            from app.services import ai_model_registry
+
+            # In a thread: a blocking DB read on the event loop is what made
+            # the API health page time out, and this is the same mistake.
+            choice = await asyncio.to_thread(
+                ai_model_registry.resolve_sync, purpose, self.settings
+            )
+            prefer_anthropic = choice.vendor == "anthropic"
+            primary_model = env_openai if prefer_anthropic else choice.model
+            fallback_model = choice.model if prefer_anthropic else env_anthropic
+            if choice.reason:
+                logger.warning("Assistant model choice not honoured: %s", choice.reason)
+
+        if self.settings.openai_api_key and not prefer_anthropic:
             try:
                 logger.info("Assistant primary model=%s", primary_model)
                 text = await self._call_openai(model=primary_model, system=system, user_text=user_text)

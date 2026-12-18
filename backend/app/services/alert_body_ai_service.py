@@ -78,6 +78,10 @@ def run_alert_body_ai_analysis(
     boundary: Any,
     context: str | None = None,
     model: str | None = None,
+    #: Which job this is, for model selection. The two alert jobs differ only
+    #: by who submitted the alert, which this layer cannot see — so it is
+    #: passed in rather than guessed.
+    purpose: str | None = None,
     schema_version: str = "1.0",
     findings_digest: str | None = None,
     log_context_digest: str | None = None,
@@ -104,6 +108,7 @@ def run_alert_body_ai_analysis(
                 title=title,
                 context=context,
                 model=model,
+                purpose=purpose,
                 findings_digest=findings_digest,
                 log_context_digest=log_context_digest,
                 boundary=boundary,
@@ -158,6 +163,7 @@ async def _analyse(
     title: str,
     context: str | None,
     model: str | None,
+    purpose: str | None = None,
     findings_digest: str | None = None,
     log_context_digest: str | None = None,
     boundary: Any = None,
@@ -222,7 +228,7 @@ async def _analyse(
     try:
         return await _run_assistant(
             session_factory, entry_text=entry_text, title=title,
-            model=model, boundary=boundary,
+            model=model, purpose=purpose, boundary=boundary,
         )
     finally:
         # Must be awaited on the loop that opened the connections.
@@ -235,6 +241,7 @@ async def _run_assistant(
     entry_text: str,
     title: str,
     model: str | None,
+    purpose: str | None,
     boundary: Any,
 ) -> dict[str, Any]:
     # One session per step, exactly like the assistant API endpoints do. Sessions
@@ -265,7 +272,9 @@ async def _run_assistant(
         )
 
     async with session_factory() as db:
-        completed = await AssistantService(db).run_session(session_id, model=model)
+        completed = await AssistantService(db).run_session(
+            session_id, model=model, purpose=purpose
+        )
         result_json = completed.result_json or {}
         return {
             "assistant_session_id": str(completed.id),

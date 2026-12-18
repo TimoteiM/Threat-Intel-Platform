@@ -8,6 +8,7 @@ import { type ListDensity, type ThemePreference } from "@/lib/settings";
 import type { APIHealthResponse, APIProviderHealth, APIHealthStatus } from "@/lib/types";
 import { useSettingsPreferences } from "@/components/settings/SettingsPreferencesProvider";
 import CostSection from "@/components/settings/CostSection";
+import ModelsSection from "@/components/settings/ModelsSection";
 import AccountSection from "@/components/settings/AccountSection";
 import UsersSection from "@/components/settings/UsersSection";
 
@@ -417,6 +418,13 @@ export default function SettingsPageClient() {
             })}
           </div>
         )}
+      </SectionCard>
+
+      <SectionCard
+        title="AI models"
+        description="Which model answers which job. API keys stay in the environment; this chooses, per job, which configured provider and model it uses."
+      >
+        <ModelsSection />
       </SectionCard>
 
       {/* Directly after API Health, because they answer halves of one question:

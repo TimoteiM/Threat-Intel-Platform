@@ -1956,3 +1956,59 @@ class IntegrationAudit(Base):
     at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class AIModelAssignment(Base):
+    """Which model answers one job, deployment-wide.
+
+    Keyed on `purpose` alone, not on tenant. Unlike `tenant_integrations` this
+    carries no credential and names no customer: it is a cost-and-quality
+    choice about this deployment's own spend, made by whoever runs the
+    platform, and the credentials it selects between are themselves
+    deployment-wide environment variables. Putting it on the tenant axis would
+    invent an authorisation question the data cannot answer and imply a
+    per-customer billing split that does not exist.
+
+    What this row deliberately does not have
+    ----------------------------------------
+    **No `enabled` column**, for the reason `TenantIntegration` records: a row
+    saying "Anthropic, enabled" is worthless next to an `ANTHROPIC_API_KEY`
+    that was removed. Whether a choice is honoured is derived on every call by
+    `ai_model_registry.resolve()` from this row *and* the live settings, and
+    that function reports which of the two answered.
+
+    **Nullable `model`, meaningfully.** A row may name a vendor and leave the
+    model null: "run this job on Anthropic, whatever model Anthropic is set
+    to". That is a different instruction from pinning a specific id, and
+    collapsing them would make a deployment-wide model change silently skip
+    every job somebody had touched.
+
+    **No foreign key to anything.** `purpose` is a key from
+    `ai_model_registry.PURPOSES`, which is code, not data. A row whose purpose
+    no longer exists in the build is inert rather than broken — `resolve()`
+    only ever looks rows up by a purpose it already knows.
+    """
+
+    __tablename__ = "ai_model_assignments"
+    __table_args__ = (
+        UniqueConstraint("purpose", name="uq_ai_model_assignment_purpose"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    #: A key from `ai_model_registry.PURPOSES`.
+    purpose: Mapped[str] = mapped_column(String(64), nullable=False)
+    #: A key from `ai_model_registry.VENDORS`.
+    vendor: Mapped[str] = mapped_column(String(32), nullable=False)
+    #: Null means "this vendor's configured model", not "no model".
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Who last changed it. A model choice changes what every future report is
+    #: written by, so it is attributable for the same reason a suppression is.
+    updated_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

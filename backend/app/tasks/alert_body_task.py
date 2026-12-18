@@ -38,6 +38,10 @@ CARRIED_THROUGH_REANALYSIS: tuple[str, ...] = (
     "alert_kind",
     "event_time",
     "suppressed_by_exclusion",
+    # Which of the two alert jobs this is, for model selection. Written once
+    # at ingest and never recomputed, so losing it here would silently move
+    # every re-analysed alert onto the other job's model.
+    "submitted_by_kind",
     # A re-analysis rewrites the payload wholesale, so anything the
     # request itself recorded has to be carried or it is lost by the
     # run it asked for. `previous_analyses` is the kept verdict the
@@ -147,6 +151,7 @@ def run_alert_body_investigation_task(
             # from this, so before it was threaded through, a verified Falcon
             # contributed to no verdict at all.
             tenant_id=run.tenant_id,
+            ai_purpose=_ai_purpose_of(run),
         )
         summary = payload.get("summary") or {}
         # The sender's own reference travels with the run, so their callback and
@@ -212,6 +217,28 @@ def run_alert_body_investigation_task(
 
     _dispatch_callback(parsed_id)
     return run_id
+
+
+def _ai_purpose_of(run: Any) -> str:
+    """Which alert job this run is, for model selection.
+
+    An alert posted over an API key by another platform and one a signed-in
+    analyst submitted run the same pipeline, and until `submitted_by_kind` was
+    recorded at ingest nothing downstream could tell them apart. The
+    distinction is the whole point of having two purposes: the automatic job is
+    one call per ingested alert including the overwhelming majority that are
+    noise, and the manual one was asked for by a person.
+
+    **Defaults to the manual job, deliberately.** Runs created before
+    `submitted_by_kind` existed carry nothing, and so does the in-process path.
+    Reading that absence as "automatic" would quietly move historical
+    re-analyses onto whatever cheap model the high-volume job is assigned,
+    which is the direction that loses information; defaulting to manual keeps
+    them on the better one. Absence is not a value here either way, so it
+    resolves to the job a person would have chosen.
+    """
+    kind = str((getattr(run, "result_json", None) or {}).get("submitted_by_kind") or "")
+    return "alert_analysis_auto" if kind == "api_key" else "alert_analysis_manual"
 
 
 def _dispatch_callback(run_uuid: uuid.UUID) -> None:

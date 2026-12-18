@@ -12,6 +12,7 @@ Flow:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -77,15 +78,41 @@ async def run_analyst(
         len(messages),
     )
 
-    primary_model = (settings.openai_model or DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
-    fallback_model = (settings.anthropic_model or DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
+    env_openai = (settings.openai_model or DEFAULT_PRIMARY_MODEL).strip() or DEFAULT_PRIMARY_MODEL
+    env_anthropic = (settings.anthropic_model or DEFAULT_FALLBACK_MODEL).strip() or DEFAULT_FALLBACK_MODEL
+
+    # Which model answers this job, as chosen in Settings. Resolved in a thread
+    # because the lookup is a blocking database read and this is the event
+    # loop — the same reason `/api/admin/api-health` is wrapped.
+    #
+    # The choice decides which vendor is tried *first* and with which model; it
+    # does not remove the other one. A provider incident would otherwise turn a
+    # pinned job into a dead feature, which is the worse failure.
+    from app.services import ai_model_registry
+
+    choice = await asyncio.to_thread(
+        ai_model_registry.resolve_sync, "indicator_investigation", settings
+    )
+    prefer_anthropic = choice.vendor == "anthropic"
+    primary_model = env_openai if prefer_anthropic else choice.model
+    fallback_model = choice.model if prefer_anthropic else env_anthropic
+    if choice.reason:
+        # A chosen vendor that could not be used. Logged rather than dropped:
+        # Settings shows the choice, so the log has to say it was not honoured.
+        logger.warning(
+            "[%s] Analyst model choice not honoured: %s",
+            evidence.investigation_id, choice.reason,
+        )
     max_output_tokens = max(1024, int(getattr(settings, "analyst_max_output_tokens", 8192) or 8192))
 
     raw_text = ""
     actual_model = primary_model
 
     # ── Primary: OpenAI ──────────────────────────────────────────────────────
-    if settings.openai_api_key:
+    # Skipped entirely when this job is assigned to Anthropic, which is what
+    # makes the assignment mean "run it here" rather than "run it here if
+    # OpenAI happens to fail".
+    if settings.openai_api_key and not prefer_anthropic:
         try:
             logger.info(
                 f"[{evidence.investigation_id}] Calling primary analyst "
@@ -116,6 +143,12 @@ async def run_analyst(
                 f"({type(exc).__name__}: {exc}) - will fall back to Claude Haiku 4.5"
             )
             raw_text = ""
+    elif prefer_anthropic:
+        # Not a warning: this is the configured behaviour, not a degradation.
+        logger.info(
+            f"[{evidence.investigation_id}] Indicator investigations are assigned to "
+            f"Anthropic ({fallback_model}) in Settings — calling it directly"
+        )
     else:
         logger.warning(
             f"[{evidence.investigation_id}] OPENAI_API_KEY not set — "

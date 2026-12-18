@@ -58,7 +58,12 @@ def _sent(body: str, *, boundary, digest: str | None = None) -> str:
     """The text handed to `AssistantService`, from the real assembly."""
     captured = {}
 
-    async def _capture(session_factory, *, entry_text, title, model, boundary):
+    # `**rest` so a new keyword on the real `_run_assistant` does not fail this
+    # probe. It captures `entry_text` — the one thing these tests are about —
+    # and takes no view on the rest of the signature. `purpose` was added for
+    # per-job model selection and broke every test in this file at once, which
+    # is a lot of noise for a parameter none of them assert on.
+    async def _capture(session_factory, *, entry_text, title, model, boundary, **rest):
         captured["text"] = entry_text
         return {}
 
@@ -264,7 +269,7 @@ def test_the_report_says_it_was_withheld_rather_than_merely_failed():
 
 def test_a_successful_run_is_not_marked_withheld():
     """The positive control for the flag above."""
-    async def _ok(session_factory, *, entry_text, title, model, boundary):
+    async def _ok(session_factory, *, entry_text, title, model, boundary, **rest):
         return {"report_markdown": "ok"}
 
     original = ai._run_assistant
