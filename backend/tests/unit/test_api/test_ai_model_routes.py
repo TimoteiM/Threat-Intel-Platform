@@ -19,6 +19,32 @@ from app.api import admin
 from app.api.router import api_router
 
 
+@pytest.fixture(autouse=True)
+def _no_provider_calls(monkeypatch):
+    """Keep the provider model lists out of the unit suite.
+
+    The GET asks each vendor for its models, which is a real outbound HTTP
+    call. Left alone these fourteen tests took 11.1s instead of 4.0s and made
+    the suite depend on the internet and on a credential being valid. The
+    catalogue has its own tests; here it is stubbed so the assertions are about
+    the endpoint.
+    """
+    from app.services import ai_model_catalogue
+
+    ai_model_catalogue._CACHE.clear()
+    monkeypatch.setitem(
+        ai_model_catalogue._FETCHERS, "openai",
+        lambda _s: ([{"id": "gpt-env", "label": "gpt-env"},
+                     {"id": "gpt-4.1", "label": "gpt-4.1"}], None),
+    )
+    monkeypatch.setitem(
+        ai_model_catalogue._FETCHERS, "anthropic",
+        lambda _s: ([{"id": "claude-env", "label": "Claude Env"}], None),
+    )
+    yield
+    ai_model_catalogue._CACHE.clear()
+
+
 def _routes():
     """Every leaf route, walking the `_IncludedRouter` wrappers.
 
@@ -298,3 +324,82 @@ def test_clearing_deletes_the_row_rather_than_pinning_the_default(monkeypatch):
     assert result["cleared"] is True
     assert result["effective"]["source"] != "assignment"
     assert db.committed is True
+
+
+# --- the model list the dropdown is built from ------------------------------
+
+
+def test_each_vendor_carries_the_models_it_will_accept(monkeypatch):
+    """Chosen from a list rather than typed: a model id typed by hand is a typo
+    waiting to reach production. The list is the provider's own answer."""
+    payload = _get(_DB(), monkeypatch)
+
+    vendors = {v["key"]: v for v in payload["vendors"]}
+    assert [m["id"] for m in vendors["openai"]["models"]] == ["gpt-env", "gpt-4.1"]
+    assert vendors["openai"]["models_reason"] is None
+
+    # `_Settings` has no Anthropic key, so its fetcher never runs — the list is
+    # empty and names the variable to set. Written first expecting the stubbed
+    # display name, which was wrong: an unset key short-circuits before the
+    # provider is asked anything, and that is the right order.
+    assert "ANTHROPIC_API_KEY" in vendors["anthropic"]["models_reason"]
+    # Even so, the model actually in use stays selectable.
+    assert [m["id"] for m in vendors["anthropic"]["models"]] == ["claude-env"]
+
+
+def test_a_display_name_is_used_where_the_provider_gives_one(monkeypatch):
+    """Anthropic returns a human name, OpenAI does not — which is why `label`
+    is a separate field rather than the id reused for both."""
+    class _Both(_Settings):
+        anthropic_api_key = "k"
+
+    monkeypatch.setattr(admin, "get_settings", lambda: _Both())
+    payload = asyncio.run(admin.get_ai_model_assignments(_DB()))
+
+    anthropic = next(v for v in payload["vendors"] if v["key"] == "anthropic")
+    assert anthropic["models_reason"] is None
+    assert anthropic["models"][0]["label"] == "Claude Env"
+    assert anthropic["models"][0]["id"] == "claude-env"
+
+
+def test_the_model_in_use_is_always_offered_even_if_unlisted(monkeypatch):
+    """A pinned id the vendor no longer lists must still appear, or the
+    dropdown silently drops the value in use and the first save changes the
+    model by accident."""
+    payload = _get(_DB([_Row("case_story", "openai", "gpt-retired")]), monkeypatch)
+
+    openai_models = next(v for v in payload["vendors"] if v["key"] == "openai")["models"]
+    ids = [m["id"] for m in openai_models]
+    assert "gpt-retired" in ids
+    assert ids[0] == "gpt-retired", "the unlisted model in use is offered first"
+    assert "not listed" in openai_models[0]["label"]
+
+
+def test_a_provider_that_cannot_be_listed_reports_why(monkeypatch):
+    """The UI falls back to a text field on this, so an outage or a rejected
+    key never makes a model unchangeable."""
+    from app.services import ai_model_catalogue
+
+    def _reject(_s):
+        raise RuntimeError("Error code: 401 - invalid x-api-key")
+
+    monkeypatch.setitem(ai_model_catalogue._FETCHERS, "anthropic", _reject)
+    ai_model_catalogue._CACHE.clear()
+
+    # A key must be present for the fetcher to run at all: an unset key is
+    # refused earlier, with a different and correct reason.
+    class _Both(_Settings):
+        anthropic_api_key = "k"
+
+    monkeypatch.setattr(admin, "get_settings", lambda: _Both())
+    payload = asyncio.run(admin.get_ai_model_assignments(_DB()))
+
+    anthropic = next(v for v in payload["vendors"] if v["key"] == "anthropic")
+    assert anthropic["models"] == [] or all(
+        "not listed" in m["label"] for m in anthropic["models"]
+    )
+    assert "rejected the configured API key" in anthropic["models_reason"]
+    # The control: the other provider is unaffected.
+    openai = next(v for v in payload["vendors"] if v["key"] == "openai")
+    assert openai["models_reason"] is None
+    assert len(openai["models"]) >= 2

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from typing import Any
 
 from datetime import datetime, timezone
 
@@ -84,6 +85,7 @@ def _ai_identity(request: Request | None) -> dict | None:
 @router.get("/ai-models")
 async def get_ai_model_assignments(
     db: DBSession,
+    refresh: bool = False,
 ) -> dict:
     """Every job that calls a model, what answers it now, and where that came from.
 
@@ -128,6 +130,20 @@ async def get_ai_model_assignments(
             "vendors": list(purpose.supported_vendors or [v.key for v in registry.VENDORS]),
         })
 
+    # The models each provider will accept, asked of the provider. Fetched in
+    # a thread: these are blocking HTTP calls and this is the event loop —
+    # inline they made the API health page return "Internal Server Error" on
+    # first load and succeed on a refresh. Cached for ten minutes, because the
+    # listing changes on the vendor's release cadence and this runs on every
+    # Settings render.
+    from app.services import ai_model_catalogue
+
+    catalogue: dict[str, tuple[list[dict[str, Any]], str | None]] = {}
+    for vendor in registry.VENDORS:
+        catalogue[vendor.key] = await asyncio.to_thread(
+            ai_model_catalogue.for_vendor, vendor.key, settings, refresh=refresh
+        )
+
     return {
         "vendors": [
             {
@@ -139,6 +155,23 @@ async def get_ai_model_assignments(
                 "default_model": registry.default_for(v.key, settings)[0],
                 "key_env": v.key_field.upper(),
                 "model_env": v.model_field.upper(),
+                # Always carries whatever is actually in use, even if the
+                # vendor no longer lists it — otherwise the dropdown would
+                # silently drop the current value and the first save would
+                # change the model by accident.
+                "models": ai_model_catalogue.with_current(
+                    catalogue[v.key][0],
+                    registry.default_for(v.key, settings)[0],
+                    *[
+                        (assignments.get(p.key) or {}).get("model")
+                        for p in registry.PURPOSES
+                        if (assignments.get(p.key) or {}).get("vendor") == v.key
+                    ],
+                ),
+                # Set only when the list could not be fetched. The UI shows it
+                # and falls back to a text field, so a provider outage never
+                # makes a model unchangeable.
+                "models_reason": catalogue[v.key][1],
             }
             for v in registry.VENDORS
         ],

@@ -50,9 +50,9 @@ export default function ModelsSection() {
   // reload that follows every save.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refresh = false) => {
     try {
-      setData(await getAIModelSettings());
+      setData(await getAIModelSettings(refresh));
       setError(null);
     } catch (e: any) {
       setError(e?.message || String(e));
@@ -62,6 +62,18 @@ export default function ModelsSection() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // The provider lists are cached for ten minutes. A model released since the
+  // last fetch would otherwise be unselectable until it expired.
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = async () => {
+    setRefreshing(true);
+    try {
+      await load(true);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const save = async (purpose: string, vendor: string, model: string | null) => {
     setBusy(purpose);
@@ -134,6 +146,25 @@ export default function ModelsSection() {
 
       {/* Which providers exist, and which are usable. An unconfigured one is
           still listed so the page can name the variable to set. */}
+      <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+        <button
+          onClick={() => void refresh()}
+          disabled={refreshing}
+          style={{
+            padding: "5px 11px",
+            borderRadius: 6,
+            border: "1px solid var(--border)",
+            background: "transparent",
+            color: "var(--text-dim)",
+            fontFamily: MONO,
+            fontSize: 11.5,
+            cursor: refreshing ? "default" : "pointer",
+          }}
+        >
+          {refreshing ? "Refreshing model lists…" : "Refresh model lists"}
+        </button>
+      </div>
+
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 16 }}>
         {(data?.vendors || []).map((vendor) => (
           <div
@@ -194,7 +225,16 @@ function PurposeRow({
   onClear,
 }: {
   purpose: AIModelPurpose;
-  vendorsByKey: Record<string, { label: string; configured: boolean; default_model: string }>;
+  vendorsByKey: Record<
+    string,
+    {
+      label: string;
+      configured: boolean;
+      default_model: string;
+      models: Array<{ id: string; label: string }>;
+      models_reason: string | null;
+    }
+  >;
   busy: boolean;
   draft: string | undefined;
   onDraft: (value: string) => void;
@@ -207,6 +247,8 @@ function PurposeRow({
 
   const modelText = draft ?? purpose.assigned_model ?? "";
   const vendorDefault = vendorsByKey[vendor]?.default_model || "";
+  const models = vendorsByKey[vendor]?.models || [];
+  const modelsReason = vendorsByKey[vendor]?.models_reason || null;
 
   return (
     <div
@@ -247,23 +289,56 @@ function PurposeRow({
             ))}
           </select>
 
-          <input
-            value={modelText}
-            onChange={(e) => onDraft(e.target.value)}
-            placeholder={vendorDefault || "provider default"}
-            disabled={busy}
-            spellCheck={false}
-            style={{
-              padding: "6px 8px",
-              borderRadius: 6,
-              border: "1px solid var(--border)",
-              background: "var(--surface-2, #1b2436)",
-              color: "var(--text)",
-              fontFamily: MONO,
-              fontSize: 12,
-              width: 230,
-            }}
-          />
+          {/* The provider's own list. A text field only when that list could
+              not be fetched — a rejected key or an outage must not make the
+              model unchangeable. */}
+          {models.length > 0 ? (
+            <select
+              value={modelText}
+              onChange={(e) => onDraft(e.target.value)}
+              disabled={busy}
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                background: "var(--surface-2, #1b2436)",
+                color: "var(--text)",
+                fontFamily: MONO,
+                fontSize: 12,
+                maxWidth: 300,
+              }}
+            >
+              {/* Blank is a real choice, not a placeholder: it means "this
+                  provider's configured model", which keeps following
+                  OPENAI_MODEL when that changes. */}
+              <option value="">
+                {vendorDefault ? `provider default (${vendorDefault})` : "provider default"}
+              </option>
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              value={modelText}
+              onChange={(e) => onDraft(e.target.value)}
+              placeholder={vendorDefault || "provider default"}
+              disabled={busy}
+              spellCheck={false}
+              style={{
+                padding: "6px 8px",
+                borderRadius: 6,
+                border: "1px solid var(--border)",
+                background: "var(--surface-2, #1b2436)",
+                color: "var(--text)",
+                fontFamily: MONO,
+                fontSize: 12,
+                width: 230,
+              }}
+            />
+          )}
 
           <button
             onClick={() => onSave(purpose.key, vendor, modelText.trim() || null)}
@@ -329,6 +404,12 @@ function PurposeRow({
           </span>
         )}
       </div>
+
+      {modelsReason && (
+        <div style={{ marginTop: 6, fontSize: 11.5, color: "#f0a050", lineHeight: 1.55 }}>
+          {modelsReason}
+        </div>
+      )}
 
       {purpose.effective.reason && (
         <div style={{ marginTop: 6, fontSize: 11.5, color: "#f07050", lineHeight: 1.55 }}>

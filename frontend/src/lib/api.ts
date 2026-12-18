@@ -2558,6 +2558,14 @@ export interface AIModelVendor {
   default_model: string;
   key_env: string;
   model_env: string;
+  /** What this provider will accept, asked of the provider rather than written
+   *  down here. Always contains whatever is currently in use, even when the
+   *  vendor no longer lists it. */
+  models: Array<{ id: string; label: string }>;
+  /** Set only when the list could not be fetched — an unset key and a rejected
+   *  key send a reader to different places, and both would otherwise show as
+   *  "no models". */
+  models_reason: string | null;
 }
 
 export interface AIModelPurpose {
@@ -2591,8 +2599,12 @@ export interface AIModelSettings {
   any_vendor_configured: boolean;
 }
 
-export function getAIModelSettings() {
-  return request<AIModelSettings>("/admin/ai-models");
+/** `refresh` bypasses the ten-minute cache on the providers' model lists, for
+ *  when a model was released since the last fetch. */
+export function getAIModelSettings(refresh = false) {
+  return request<AIModelSettings>(
+    `/admin/ai-models${refresh ? "?refresh=true" : ""}`,
+  );
 }
 
 /** Choose the vendor, and optionally the model, for one job. A blank or
