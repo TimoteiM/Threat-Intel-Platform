@@ -158,7 +158,11 @@ PURPOSES: tuple[Purpose, ...] = (
             "analyst pasted into the assistant, with no pipeline around it — "
             "no SIEM retrieval, no detection history, no indicator "
             "enrichment. The model sees only what was pasted, so this job "
-            "leans on the model's own reading more than any other here."
+            "leans on the model's own reading more than any other here. It "
+            "answers in two short paragraphs — what the lines show, then one "
+            "disposition line — rather than the sectioned report the alert "
+            "body page writes, because the sections that report fills come "
+            "from a pipeline this surface does not have."
         ),
         call_site="app.services.assistant_service",
     ),

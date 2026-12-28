@@ -21,6 +21,7 @@ from app.services.provider_usage_metrics import record_provider_request
 from app.services.assistant_prompt_service import (
     build_alert_analysis_prompt,
     build_incident_correlation_prompt,
+    depth_for_purpose,
 )
 from app.services.assistant_sanitizer_service import sanitize_entries
 from app.services import token_boundary
@@ -424,8 +425,15 @@ class AssistantService:
             restored, unresolved = self._replace_unresolved_tokens(
                 restored, merged_token_map
             )
+            # The depth is passed, not used to skip this: a model that drops
+            # the filename it was given is a failure mode of every format, and
+            # the brief one naming the process in its first paragraph is an
+            # instruction rather than a guarantee. What the depth changes is
+            # where the sentence lands — see `_ensure_alert_key_observables`.
             if assistant_session.mode == "alert_analysis":
-                restored = self._ensure_alert_key_observables(restored, raw_entries)
+                restored = self._ensure_alert_key_observables(
+                    restored, raw_entries, depth=depth_for_purpose(effective_purpose)
+                )
             final_report = self._append_resolved_identifiers(
                 restored, merged_token_map, written_in=cleaned
             )
@@ -753,8 +761,17 @@ class AssistantService:
         )
         return report + table
 
-    def _ensure_alert_key_observables(self, report: str, raw_entries: list[str]) -> str:
-        """Add one readable sentence when the model omits core endpoint observables."""
+    def _ensure_alert_key_observables(
+        self, report: str, raw_entries: list[str], *, depth: str = "concise"
+    ) -> str:
+        """Add one readable sentence when the model omits core endpoint observables.
+
+        `depth` decides only where the sentence goes when no disposition line
+        can be found. For the ticket formats the fallback builds a `SOC
+        Resolution:` heading and folds the report under it; for the brief
+        format that would put back the ticket scaffolding the format exists
+        to leave out, so the sentence is simply appended.
+        """
         observables = self._extract_endpoint_observables(raw_entries)
         if not observables:
             return report
@@ -801,19 +818,26 @@ class AssistantService:
         # the one placement the paragraph above forbids.
         folded = report.casefold()
         marker = -1
-        for found in self._RESOLUTION_LINE_RE.finditer(report):
-            marker = found.start()
+        for pattern in (self._RESOLUTION_LINE_RE, self._DISPOSITION_LINE_RE):
+            for found in pattern.finditer(report):
+                marker = found.start()
         if marker != -1:
             head, tail = report[:marker], report[marker:]
             return head.rstrip() + " " + sentence + "\n\n" + tail
-        if "soc resolution" not in folded:
+        if depth != "brief" and "soc resolution" not in folded:
             return f"SOC Resolution:\n\n{report.strip()} {sentence}".strip()
         return report.rstrip() + " " + sentence
 
-    #: The final disposition line, in either format: `Resolution:` on its own
-    #: line, with or without the heading marks the detailed format gives it.
-    #: Anchored to a line start so "SOC Resolution:" cannot match it.
+    #: The final disposition line, in either ticket format: `Resolution:` on
+    #: its own line, with or without the heading marks the detailed format
+    #: gives it. Anchored to a line start so "SOC Resolution:" cannot match it.
     _RESOLUTION_LINE_RE = re.compile(r"^#{0,6}[ \t]*resolution:[ \t]*$", re.I | re.M)
+
+    #: The brief format's closing line, which carries its verdict inline —
+    #: `Disposition: benign — reason` — so unlike the two above it is a label
+    #: *followed by* content rather than a heading over a paragraph. Requiring
+    #: something after the colon is what keeps it from matching a bare word.
+    _DISPOSITION_LINE_RE = re.compile(r"^#{0,6}[ \t]*disposition:[ \t]*\S", re.I | re.M)
 
     @staticmethod
     def _join_natural_clauses(clauses: list[str]) -> str:

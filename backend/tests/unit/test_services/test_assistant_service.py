@@ -674,6 +674,50 @@ def test_a_bare_reply_is_given_the_soc_heading_not_the_old_one():
     assert "Event Interpretation" not in out
 
 
+def test_the_brief_format_keeps_its_disposition_last_and_gains_no_heading():
+    """The brief format's closing line carries its verdict *inline*.
+
+    `Disposition: benign — reason` is a label followed by content, where both
+    ticket formats put a label on its own line over a paragraph, so the regex
+    that finds one does not find the other. Two things had to hold here and
+    neither came free: the sentence lands above that line, and the no-marker
+    fallback stops building a `SOC Resolution:` heading — which would fold a
+    two-paragraph summary under ticket scaffolding, putting back the whole of
+    what this format exists to leave out.
+    """
+    # The host is deliberately absent from the narrative: `_RAW` yields
+    # `endpoint: WS01` as its only core observable, so a report that already
+    # names WS01 is returned untouched and every assertion below would hold
+    # without the code under test doing anything. The first version of this
+    # test wrote "svchost.exe on WS01" and passed with the disposition marker
+    # removed entirely.
+    report = (
+        "A service process opened 42 outbound connections.\n\n"
+        "Disposition: inconclusive — the destination address is unverified."
+    )
+    out = _svc()._ensure_alert_key_observables(report, _RAW, depth="brief")
+
+    assert out != report, "the observable was not added at all"
+    assert "WS01" in out
+    assert out.rstrip().endswith("the destination address is unverified."), (
+        "the sentence landed after the disposition, which must stay last"
+    )
+    assert "SOC Resolution" not in out
+
+    # And with no disposition line at all, still no heading is invented.
+    bare = _svc()._ensure_alert_key_observables(
+        "Event 4688 recorded a process start.", _RAW, depth="brief"
+    )
+    assert "WS01" in bare
+    assert "SOC Resolution" not in bare
+    # The ticket formats are unchanged by that branch — the positive control,
+    # because a fix that silenced the heading everywhere would pass the two
+    # assertions above and break the ticket path with nothing to show it.
+    assert _svc()._ensure_alert_key_observables(
+        "Event 4688 recorded a process start.", _RAW
+    ).startswith("SOC Resolution:")
+
+
 def test_nothing_is_appended_when_the_observable_is_already_named():
     """The dangerous direction: this helper exists to fill a gap, not to add a
     sentence to every report. A report that already names the endpoint must be

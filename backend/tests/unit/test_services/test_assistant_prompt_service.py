@@ -357,35 +357,88 @@ def test_the_verbatim_rule_stays_out_of_the_concise_prompt() -> None:
     assert "character for character" not in prompt_service.ALERT_ANALYSIS_SYSTEM_PROMPT
 
 
-def test_splitting_a_job_out_does_not_quietly_shorten_its_report():
-    """**The silent half of giving the assistant its own model.**
+def test_the_assistant_answers_briefly_and_the_alert_page_does_not():
+    """The two jobs differ in their input, so they differ in their answer.
 
-    `DETAILED_PURPOSES` is a hand-kept frozenset keyed by purpose, and
-    `depth_for_purpose` returns `concise` for anything it does not name — with
-    no error, nowhere. So splitting `assistant_alert_analysis` out of
-    `alert_analysis_manual` to give it a dropdown would, on its own, have
-    switched the platform's most-used AI surface from the sectioned report to
-    the ticket body as a side effect.
-
-    Both keys are asserted together: the point is not that one is detailed,
-    it is that the split preserved what the analyst was already getting.
+    Asked for on 2026-12-28: the assistant is where an analyst pastes logs and
+    wants a summary of what happened, not the alert body page's sectioned
+    report. The pairing is the assertion — a change that shortened both, or
+    that shortened neither, would be wrong in the same way.
     """
-    assert prompt_service.depth_for_purpose("assistant_alert_analysis") == "detailed"
+    assert prompt_service.depth_for_purpose("assistant_alert_analysis") == "brief"
     assert prompt_service.depth_for_purpose("alert_analysis_manual") == "detailed"
+
+    brief, _ = prompt_service.build_alert_analysis_prompt(
+        title="t", sanitized_entries=[], purpose="assistant_alert_analysis"
+    )
+    # Not the sectioned report, and not the ticket body either.
+    for heading in ("## 1. Summary", "## 4. Chronology", "## 9. Recommended next steps"):
+        assert heading not in brief, heading
+    assert "SOC Resolution:" not in brief
+    assert "Prefer 120-250 words" not in brief
+    assert "Disposition: <benign|suspicious|malicious|inconclusive>" in brief
+
+
+def test_the_brief_answer_says_what_it_did_not_look_at():
+    """A disposition from pasted logs alone must carry its own scope.
+
+    This is the one surface with no SIEM window, no indicator enrichment, no
+    sandbox and no detection history behind it, and it still returns a verdict
+    word. Without the scope paragraph that word reads as the platform's
+    considered answer — the misreading the format itself would be causing, and
+    the reason `inconclusive` is named as a correct outcome rather than a
+    failure to reach one.
+    """
+    # Whitespace-normalised: where the prompt happens to wrap is not the
+    # contract, and asserting on the wrap makes reflowing a paragraph a test
+    # failure. The first version of this test failed on exactly that.
+    brief = " ".join(prompt_service.ALERT_ANALYSIS_BRIEF_SYSTEM_PROMPT.split())
+    for rule in (
+        "No SIEM window around them has been retrieved",
+        "no indicator has been checked against any threat intelligence source",
+        "the detection's history on this estate has not been consulted",
+        "is a correct disposition, not a failure to reach one",
+        "Never write that a thing is clean because nothing here shows it dirty",
+    ):
+        assert rule in brief, rule
+
+
+def test_all_three_depths_carry_the_same_discipline_rules():
+    """A shorter answer is not a looser one.
+
+    The preamble is shared rather than copied for the reason the file says:
+    every rule in it was put there by a specific failure. The brief format
+    arriving without them would be the tenth instance of
+    [[second-implementation-is-the-stale-one]] in this codebase.
+    """
+    prompts = {
+        "concise": prompt_service.ALERT_ANALYSIS_SYSTEM_PROMPT,
+        "detailed": prompt_service.ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT,
+        "brief": prompt_service.ALERT_ANALYSIS_BRIEF_SYSTEM_PROMPT,
+    }
+    for rule in (
+        "EVIDENCE DISCIPLINE",
+        "CLASSIFICATION LOGIC",
+        "Lack of additional context does NOT by itself mean",
+        'Write "[HOST_2]", never "[HOST_2] (host.example)"',
+        "4732, 4733, 4728, 4729, 4746 and 4756",
+        "INCONCLUSIVE",
+    ):
+        for depth, prompt in prompts.items():
+            assert rule in prompt, f"{rule} is missing from the {depth} prompt"
 
 
 def test_every_purpose_the_registry_offers_has_a_decided_depth():
     """The general form, so the next job added cannot inherit `concise` by
     omission without someone saying that is what they meant.
 
-    `alert_analysis_auto` is the one deliberate `concise`: it is the
-    high-volume ingested path and the ticket body is the point. Anything else
-    arriving here unnamed is a new purpose nobody classified.
+    `alert_analysis_auto` is the one deliberate `concise` in the mapping: it is
+    the high-volume ingested path and the ticket body is the point. Anything
+    else arriving here unnamed is a new purpose nobody classified.
     """
     from app.services import ai_model_registry as registry
 
-    deliberately_concise = {
-        "alert_analysis_auto",
+    decided_elsewhere = {
         "incident_correlation",
         "case_story",
         "attack_mapping",
@@ -396,10 +449,17 @@ def test_every_purpose_the_registry_offers_has_a_decided_depth():
     unclassified = [
         p.key
         for p in registry.PURPOSES
-        if p.key not in prompt_service.DETAILED_PURPOSES
-        and p.key not in deliberately_concise
+        if p.key not in prompt_service.PURPOSE_DEPTH and p.key not in decided_elsewhere
     ]
     assert unclassified == [], (
         "new purposes with no decided report depth, defaulting to concise: "
         f"{unclassified}"
     )
+
+    # Every depth the mapping names must resolve to a prompt that exists.
+    for purpose, depth in prompt_service.PURPOSE_DEPTH.items():
+        system, _ = prompt_service.build_alert_analysis_prompt(
+            title="t", sanitized_entries=[], purpose=purpose
+        )
+        assert system, purpose
+        assert depth in ("brief", "concise", "detailed"), (purpose, depth)

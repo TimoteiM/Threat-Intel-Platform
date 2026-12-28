@@ -145,6 +145,58 @@ The absence of a public address is a finding about scope, never a reason to skip
 """
 
 
+#: What the AI assistant writes for pasted logs: what happened, then the call.
+#:
+#: Asked for by the user on 2026-12-28 — "at AI assistant i want just the logs
+#: investigation, meaning just a summary phrase about what happened" — and the
+#: reason it is a third format rather than a shorter instruction is the input.
+#: The ticket body and the sectioned report are both written over a pipeline:
+#: the SIEM window, the collector results, the sandbox, the detection history.
+#: Here there is **only what somebody pasted**. Sections asking about estate
+#: activity, verified indicators or a chronology would have no input, and a
+#: model asked for a section it has nothing for will write one anyway — which
+#: is the same reason the detailed format has no "hypotheses tested" heading.
+#:
+#: It keeps the disposition. The user chose that over a purely descriptive
+#: summary when asked, so the analyst gets a triage call — but the line below
+#: naming what the reading rests on is not decoration: it is the difference
+#: between this surface and the alert body page, and an analyst who reads a
+#: disposition here as the platform's considered verdict has been misled by
+#: the format rather than by the model.
+_BRIEF_OUTPUT = """
+OUTPUT FORMAT
+
+Write two short paragraphs of plain prose and nothing else. No headings, no tables, no bullet
+lists, no numbered steps, no recommendations, no MITRE mapping, no next steps.
+
+The first paragraph is what happened: what the supplied lines actually show, in time order where
+they carry times — which host, which account, which process, what it did, and whether it succeeded
+or was blocked. Three to five sentences for a normal paste, one or two for a thin one. Use the
+real names and values from the logs; do not generalise a filename you have been given into "an
+executable".
+
+Then a final line, on its own, in exactly this form:
+
+Disposition: <benign|suspicious|malicious|inconclusive> — <one clause giving the reason>
+
+That line is the whole of your assessment. Do not restate it in the paragraph above, and do not
+qualify it with a second sentence afterwards.
+
+SCOPE OF THIS READING
+
+You are reading pasted log lines alone. No SIEM window around them has been retrieved, no
+indicator has been checked against any threat intelligence source, no file has been detonated,
+and the detection's history on this estate has not been consulted. Where your disposition would
+change if any of those had been done, say which one in the clause — "inconclusive, the destination
+address is unverified" is the honest answer and `inconclusive` is a correct disposition, not a
+failure to reach one. Never write that a thing is clean because nothing here shows it dirty.
+
+Never decline, never return an empty or placeholder answer, and never say there is nothing to
+analyse. A log line with no extractable indicator still carries a host, an account, a process, a
+file and an action, and that is what an analyst reads first.
+"""
+
+
 #: The analyst report: sections, tables, and the ticket body kept at the end.
 #:
 #: **Every section is answerable from what this platform actually sends.** The
@@ -278,26 +330,54 @@ ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT = (
     _ALERT_ANALYSIS_PREAMBLE + _DETAILED_OUTPUT + FULL_GUIDANCE + WRITING_STYLE_DETAILED_REPORT
 )
 
-#: Which purposes get the sectioned report.
+#: The same discipline and classification rules as the other two — the brief
+#: format is a shorter answer, not a looser one. `WRITING_STYLE_SOC_RESOLUTION`
+#: rather than the sectioned one: it caps how many processes get named and
+#: drops exact per-process timestamps, both of which are right here and wrong
+#: in a report that has a chronology section to build.
+ALERT_ANALYSIS_BRIEF_SYSTEM_PROMPT = (
+    _ALERT_ANALYSIS_PREAMBLE + _BRIEF_OUTPUT + FULL_GUIDANCE + WRITING_STYLE_SOC_RESOLUTION
+)
+
+#: What each job's answer is shaped like. Three depths, one line each:
+#:
+#: * `detailed` — the sectioned analyst report. An analyst on the alert body
+#:   page, reading one alert, with the whole pipeline behind it.
+#: * `concise` — the SOC ticket body, 120–250 words. The ingested volume path,
+#:   where the text goes straight into a ticket.
+#: * `brief` — what happened, then the disposition. The AI assistant, where
+#:   the only input is what somebody pasted.
 #:
 #: Depth follows the job rather than a deployment setting, for the reason the
-#: model registry already encodes: the manual path is an analyst reading one
-#: alert and wanting the working shown, the automatic path is volume, and a
-#: single `.env` flag would have forced one answer on both. A purpose this
-#: does not name gets the ticket body.
+#: model registry already encodes: a single `.env` flag would have forced one
+#: answer on all three.
 #:
-#: `assistant_alert_analysis` is named here in the same commit that split it
-#: out of `alert_analysis_manual`, and it had to be: this frozenset is a
-#: hand-kept list keyed by purpose, so a new purpose nobody adds here gets the
-#: concise ticket body with no error raised anywhere. Splitting the job would
-#: otherwise have shortened the report on the platform's most-used AI surface
-#: as a side effect of giving it a dropdown.
-DETAILED_PURPOSES = frozenset({"alert_analysis_manual", "assistant_alert_analysis"})
+#: **Written as a mapping, not as a set of the detailed ones.** It was a
+#: frozenset while there were two depths, which meant every purpose not named
+#: in it was silently `concise` — so giving the assistant its own purpose
+#: would, on its own, have changed what the platform's most-used AI surface
+#: wrote. A mapping makes the unclassified case visible to the test below
+#: instead of resolving it by omission.
+PURPOSE_DEPTH: dict[str, str] = {
+    "alert_analysis_manual": "detailed",
+    "alert_analysis_auto": "concise",
+    "assistant_alert_analysis": "brief",
+}
+
+#: Kept as a derived view, not a second list: callers and tests that ask "is
+#: this the sectioned report" should not have to know how the mapping spells it.
+DETAILED_PURPOSES = frozenset(k for k, v in PURPOSE_DEPTH.items() if v == "detailed")
 
 
 def depth_for_purpose(purpose: str | None) -> str:
-    """`detailed` or `concise`, from the job the analysis is being run for."""
-    return "detailed" if purpose in DETAILED_PURPOSES else "concise"
+    """`detailed`, `concise` or `brief`, from the job being run.
+
+    An unknown purpose gets `concise`: it is the ticket body, which is the
+    cheapest and the only one of the three that is safe to produce for a job
+    nobody has classified. `test_every_purpose_the_registry_offers_has_a_
+    decided_depth` is what stops that default standing in for a decision.
+    """
+    return PURPOSE_DEPTH.get(purpose or "", "concise")
 
 
 INCIDENT_CORRELATION_SYSTEM_PROMPT = """You are a senior SOC analyst performing complex incident correlation.
@@ -353,11 +433,10 @@ def build_alert_analysis_prompt(
     threaded from the task down to here for the model registry, and a second
     parameter saying the same thing is a second place for the two to disagree.
     """
-    system = (
-        ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT
-        if depth_for_purpose(purpose) == "detailed"
-        else ALERT_ANALYSIS_SYSTEM_PROMPT
-    )
+    system = {
+        "detailed": ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT,
+        "brief": ALERT_ANALYSIS_BRIEF_SYSTEM_PROMPT,
+    }.get(depth_for_purpose(purpose), ALERT_ANALYSIS_SYSTEM_PROMPT)
     return system, _build_user_payload(
         mode="alert_analysis",
         title=title,
