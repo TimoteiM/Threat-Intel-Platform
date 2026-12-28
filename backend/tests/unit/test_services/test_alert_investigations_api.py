@@ -11,6 +11,7 @@ os.environ.setdefault("OPENAI_API_KEY", "test-key")
 
 from app.api import alert_investigations as api
 from app.services import alert_report_export_service as export_service
+from app.services.alert_report_document_service import build_report_document
 from app.services.exclusion_service import ExclusionMatcher
 
 
@@ -35,6 +36,15 @@ def _run(**overrides) -> SimpleNamespace:
         "indicator_risk_score": 5,
         "created_at": datetime(2026, 8, 5, 10, 0, tzinfo=timezone.utc),
         "completed_at": datetime(2026, 8, 5, 10, 4, tzinfo=timezone.utc),
+        # The row's own identity columns. The stand-in carries them because the
+        # real row always does, and `_with_row_metadata` reads them directly:
+        # defending that read with `getattr(..., None)` would let a column
+        # rename pass every test in this file.
+        "entity_host": "exprdsh002",
+        "entity_user": None,
+        "detection_name": "Windows audit failure event",
+        "detection_rule_name": None,
+        "event_time": datetime(2026, 8, 5, 9, 59, tzinfo=timezone.utc),
         "result_json": {
             "schema_version": "1.0",
             "summary": {"overall_verdict": "benign", "indicators_total": 1},
@@ -522,6 +532,40 @@ def test_a_run_without_investigations_just_deletes_itself(stub_run):
 
     assert response["deleted_investigations"] == []
     assert db.deleted == [run]
+
+
+def test_the_payload_carries_the_row_identity_the_report_document_reads():
+    """The seam, not the halves.
+
+    `alert_report_document_service.alert_identity` falls back to
+    `entity_host` / `entity_user` / `detection_name` / `event_time` on the
+    payload. Those keys only exist because `_with_row_metadata` puts them
+    there, and a test of each side alone would pass with nothing in between.
+    """
+    row = _run(
+        result_json={"schema_version": "1.0"},  # no nested entity/alert_fields copy
+        entity_host="exprevpxy002",
+        entity_user="svc-proxy",
+        detection_name="Shell Execution Of Process Located In Tmp Directory",
+        event_time=datetime(2026, 12, 25, 7, 52, 7, tzinfo=timezone.utc),
+    )
+
+    payload = api._run_payload(row)
+    document = build_report_document(payload, audience="board")
+
+    assert document["header"]["host"] == "exprevpxy002"
+    assert document["header"]["account"] == "svc-proxy"
+    assert document["header"]["detection"] == "Shell Execution Of Process Located In Tmp Directory"
+    assert document["header"]["event_time"], "the row's event time must reach the header"
+
+
+def test_a_stored_event_time_is_not_overwritten_by_the_column():
+    """`event_time` is the one key that collides; the stored value keeps it."""
+    row = _run(
+        result_json={"event_time": "2026-12-25T07:52:07.658000+00:00"},
+        event_time=datetime(2020, 1, 1, tzinfo=timezone.utc),
+    )
+    assert api._run_payload(row)["event_time"] == "2026-12-25T07:52:07.658000+00:00"
 
 
 def test_list_rows_say_how_many_investigations_a_delete_would_take():
@@ -1288,3 +1332,78 @@ def test_a_malformed_tenant_id_is_refused_before_anything_is_created(ingest_env,
     assert caught.value.status_code == 400
     assert provisioned == []
     assert not db.added, "no run is stored for a request that was refused"
+
+
+# ── the report routes, at the HTTP edge ───────────────────────────────────────
+
+
+def _report_client(monkeypatch, run):
+    """Just the two report routes, with auth and the session stubbed out.
+
+    The `audience` pattern is enforced by FastAPI, not by the handler body, so
+    calling the handler directly would never exercise it — the check a bad
+    `?audience=` has to fail at. See [[check-the-layer-that-acts]].
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.dependencies import get_db
+
+    async def fake_scoped(db, run_id, request):
+        return run
+
+    monkeypatch.setattr(api, "_get_run_scoped", fake_scoped)
+
+    app = FastAPI()
+    app.include_router(api.router)
+    app.dependency_overrides[get_db] = lambda: None
+    return TestClient(app)
+
+
+def test_the_pdf_route_serves_a_pdf_named_for_the_alert(monkeypatch):
+    run = _run(entity_host="exprevpxy002", event_time=datetime(2026, 12, 25, 7, 52, tzinfo=timezone.utc))
+    client = _report_client(monkeypatch, run)
+
+    response = client.get(f"/api/alert-investigations/{run.id}/export/pdf?audience=board")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.content[:5] == b"%PDF-", "the body is not a PDF"
+    assert response.headers["content-disposition"] == (
+        'attachment; filename="security-brief-exprevpxy002-2026-12-25.pdf"'
+    )
+
+
+def test_the_pdf_can_be_asked_for_inline(monkeypatch):
+    run = _run()
+    client = _report_client(monkeypatch, run)
+    response = client.get(
+        f"/api/alert-investigations/{run.id}/export/pdf?audience=analyst&download=false"
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-disposition"].startswith("inline;")
+
+
+def test_an_audience_nobody_writes_for_is_refused_at_the_edge(monkeypatch):
+    """Not defaulted to analyst: a board brief is the document that leaks the
+    technical record, and silently picking one is how it would."""
+    run = _run()
+    client = _report_client(monkeypatch, run)
+
+    for path in ("/document", "/export/pdf"):
+        response = client.get(f"/api/alert-investigations/{run.id}{path}?audience=shareholders")
+        assert response.status_code == 422, (path, response.status_code)
+
+
+def test_the_document_route_serves_the_model_the_pdf_renders(monkeypatch):
+    """One model, two renderings — the drift this codebase has nine examples of."""
+    run = _run(entity_host="exprevpxy002")
+    client = _report_client(monkeypatch, run)
+
+    document = client.get(f"/api/alert-investigations/{run.id}/document?audience=board").json()
+
+    assert document["audience"] == "board"
+    assert document["header"]["host"] == "exprevpxy002"
+    assert [section["id"] for section in document["sections"]] == [
+        "what_happened", "at_risk", "established", "open", "decisions",
+    ]

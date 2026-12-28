@@ -599,6 +599,31 @@ class AssistantService:
         logger.info("Assistant fallback model=%s", fallback_model)
         return await self._call_claude(model=fallback_model, system=system, user_text=user_text)
 
+    def _max_output_tokens(self) -> int:
+        """How much report the model is allowed to write.
+
+        **This was hard-coded at 4096 and that is why reports were cut off.**
+        The detailed alert report is nine sections with a chronology table, an
+        indicator table and a ticket body; measured on the 8 most recent
+        detailed reports, 3 stopped mid-structure and 2 of those lost sections
+        5 through 9 *and* the final `Resolution:` line, so they reached an
+        analyst carrying no disposition at all. One was cut inside a table row
+        in section 4.
+
+        A length check cannot see this — a report truncated inside section 4
+        is still long — which is why it survived in plain sight.
+
+        `analyst_max_output_tokens` (16,000) already existed and is what
+        `analyst/orchestrator` uses; this path simply never read it. Clamped
+        the same way, so a misconfigured zero cannot produce an empty report.
+        """
+        configured = getattr(self.settings, "analyst_max_output_tokens", 16000)
+        try:
+            value = int(configured or 0)
+        except (TypeError, ValueError):
+            value = 0
+        return max(1024, value or 16000)
+
     async def _call_openai(self, *, model: str, system: str, user_text: str) -> str:
         client = AsyncOpenAI(api_key=self.settings.openai_api_key)
         record_provider_request("openai")
@@ -608,7 +633,7 @@ class AssistantService:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_text},
             ],
-            max_output_tokens=4096,
+            max_output_tokens=self._max_output_tokens(),
         )
         record_from_response("openai", model, response)
         raw_text = getattr(response, "output_text", None) or ""
@@ -627,7 +652,7 @@ class AssistantService:
         record_provider_request("anthropic")
         response = await client.messages.create(
             model=model,
-            max_tokens=4096,
+            max_tokens=self._max_output_tokens(),
             system=system,
             messages=[{"role": "user", "content": user_text}],
         )

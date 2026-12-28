@@ -26,6 +26,7 @@ import type {
   TuningResponse,
   SuppressionCandidate,
   TacticAlertsResponse,
+  AlertReportRendered,
 } from "./types";
 
 const BASE = "/api";
@@ -1114,6 +1115,23 @@ export function getAlertInvestigationReportList(runId: string) {
   return request<AlertReportDocument[]>(
     `/alert-investigations/${runId}/export?format=report&download=false`,
   );
+}
+
+export type ReportAudience = "board" | "analyst";
+
+/** The run as a document, the same model `/export/pdf` renders. */
+export function getAlertInvestigationDocument(runId: string, audience: ReportAudience) {
+  return request<AlertReportRendered>(
+    `/alert-investigations/${runId}/document?audience=${audience}`,
+  );
+}
+
+/**
+ * The PDF download URL. Built here rather than in the page so the page cannot
+ * drift from the endpoint's parameter names.
+ */
+export function alertInvestigationPdfUrl(runId: string, audience: ReportAudience): string {
+  return `${BASE}/alert-investigations/${runId}/export/pdf?audience=${audience}`;
 }
 
 export interface SandboxSelectionResult {

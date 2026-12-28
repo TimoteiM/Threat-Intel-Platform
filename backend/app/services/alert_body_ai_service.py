@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from app.config import get_settings
+from app.services.assistant_prompt_service import depth_for_purpose
 from app.services.assistant_service import AssistantService
 
 logger = logging.getLogger(__name__)
@@ -277,10 +278,94 @@ async def _analyse(
             # is how anyone would ever notice the model improving or getting
             # worse at this.
             report["paths_repaired"] = fixed.count
+
+            # **Is the report all there?**
+            #
+            # Measured rather than assumed, and measured on the artefact
+            # rather than on the provider's stop reason, so a report cut short
+            # for any reason is visible: 3 of the 8 most recent detailed
+            # reports stopped mid-structure, two of them losing sections 5
+            # through 9 and the closing `Resolution:` line. Nothing reported
+            # it, because a report truncated inside section 4 is still long
+            # and every length check passed.
+            #
+            # Recorded, never repaired: re-asking the model would be a second
+            # answer nobody reconciled, and a report missing its disposition
+            # must say so to whoever reads it.
+            report["completeness"] = report_completeness(
+                report["report_markdown"], depth=depth_for_purpose(purpose),
+            )
         return report
     finally:
         # Must be awaited on the loop that opened the connections.
         await engine.dispose()
+
+
+#: The headings `_DETAILED_OUTPUT` requires, in order. Kept here beside the
+#: check rather than imported from the prompt, because the prompt's text is
+#: prose a model reads and this is a contract a reader relies on — and when
+#: they disagree, the test below is what says so.
+REQUIRED_SECTIONS: tuple[str, ...] = (
+    "1. Summary",
+    "2. Alert details",
+    "3. What the telemetry shows",
+    "4. Chronology",
+    "5. Threat intelligence",
+    "6. Related activity",
+    "7. Assessment",
+    "8. What was not established",
+    "9. Recommended next steps",
+)
+
+
+def report_completeness(markdown: str, *, depth: str = "detailed") -> dict[str, Any]:
+    """Which required parts of the report are present, and whether it ends.
+
+    Only meaningful for the sectioned report: the ticket body and the brief
+    assistant answer have no headings to count, so they report
+    `applicable: false` rather than nine missing sections.
+
+    `ends_on_a_disposition` is separate from the headings. A report can carry
+    all nine and still stop mid-sentence inside the final `Resolution:` — the
+    run this was built from did exactly that — so the heading count alone
+    would have called it complete.
+    """
+    import re as _re
+
+    text = str(markdown or "")
+    if depth != "detailed":
+        return {"applicable": False, "reason": f"the {depth} format has no required sections"}
+
+    present = [
+        name for name in REQUIRED_SECTIONS
+        if _re.search(r"^#{1,3}\s*" + _re.escape(name), text, _re.M)
+    ]
+    missing = [name for name in REQUIRED_SECTIONS if name not in present]
+
+    resolution = _re.search(
+        r"^#{1,3}\s*Resolution:\s*$(?P<body>.*?)(?=^#{1,3}\s|\Z)", text, _re.M | _re.S
+    )
+    body = (resolution.group("body").strip() if resolution else "")
+    # A trailing horizontal rule is the separator before the appended
+    # identifiers table, not content. Left in, it made every *complete* report
+    # read as cut off — the false positive that would have taught everyone to
+    # ignore this field.
+    body = _re.sub(r"(?:\s*^(?:-{3,}|\*{3,}|_{3,})\s*$)+\Z", "", body, flags=_re.M).strip()
+    # An unclosed `**` or a body with no sentence end is where the model was
+    # cut off. Both were seen on real runs.
+    ends_cleanly = bool(body) and body.count("**") % 2 == 0 and bool(
+        _re.search(r"[.!?][\*`\)\]\"']*\s*$", body)
+    )
+
+    return {
+        "applicable": True,
+        "sections_present": len(present),
+        "sections_required": len(REQUIRED_SECTIONS),
+        "sections_missing": missing,
+        "has_disposition": bool(resolution),
+        "ends_on_a_disposition": ends_cleanly,
+        "complete": not missing and ends_cleanly,
+    }
 
 
 async def _run_assistant(

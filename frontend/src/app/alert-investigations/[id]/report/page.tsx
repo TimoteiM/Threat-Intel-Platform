@@ -1,12 +1,15 @@
 "use client";
 
 /**
- * Report preview — renders the `format=report` export, document by document.
+ * Report preview — the document, with the integration payload behind a tab.
  *
- * The page fetches the export endpoint itself rather than rebuilding the view
- * from other API calls, so whatever an analyst reviews here is byte-for-byte
- * what the reporting platform receives. Each document is shown with its
- * `report_type` and can be expanded to its raw JSON.
+ * Two readers, two views, and they were being served one. The default is now
+ * the report itself: the board brief or the analyst report, rendered from the
+ * same section model `/export/pdf` renders, so the preview and the download
+ * are the same document rather than two renderings of one run. The JSON array
+ * `format=report` serves is still here — it is the right view for an
+ * integrator wiring this platform to another, and the wrong one for anybody
+ * deciding whether to send a report to a board.
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -16,8 +19,16 @@ import ConsoleModule from "@/components/ui/ConsoleModule";
 import EndpointEventCard from "@/components/report/EndpointEventCard";
 import IndicatorSummaryCard from "@/components/report/IndicatorSummaryCard";
 import PageHero from "@/components/ui/PageHero";
-import { alertInvestigationExportUrl, getAlertInvestigationReportList } from "@/lib/api";
+import ReportDocument from "@/components/report/ReportDocument";
+import {
+  alertInvestigationExportUrl,
+  alertInvestigationPdfUrl,
+  getAlertInvestigationDocument,
+  getAlertInvestigationReportList,
+  type ReportAudience,
+} from "@/lib/api";
 import type {
+  AlertReportRendered,
   AlertEndpointEventReport,
   AlertExecutiveSummaryDocument,
   AlertReportDocument,
@@ -76,6 +87,12 @@ export default function AlertReportPreviewPage() {
   const [loading, setLoading] = useState(true);
   const [rawOpen, setRawOpen] = useState<Record<number, boolean>>({});
 
+  // Which document is on screen. `integration` is the old JSON view, kept
+  // because an integrator needs it; it is no longer what loads first.
+  const [view, setView] = useState<ReportAudience | "integration">("analyst");
+  const [report, setReport] = useState<Record<string, AlertReportRendered>>({});
+  const [reportError, setReportError] = useState<string | null>(null);
+
   const load = useCallback(async () => {
     try {
       setDocuments(await getAlertInvestigationReportList(runId));
@@ -87,9 +104,28 @@ export default function AlertReportPreviewPage() {
     }
   }, [runId]);
 
+  // Fetched per audience and cached, so switching tabs does not re-ask and a
+  // failure on one does not blank the other.
+  const loadReport = useCallback(
+    async (audience: ReportAudience) => {
+      try {
+        const doc = await getAlertInvestigationDocument(runId, audience);
+        setReport((prev) => ({ ...prev, [audience]: doc }));
+        setReportError(null);
+      } catch (e: any) {
+        setReportError(e?.message || `Could not load the ${audience} report`);
+      }
+    },
+    [runId],
+  );
+
   useEffect(() => {
     if (runId) load();
   }, [runId, load]);
+
+  useEffect(() => {
+    if (runId && view !== "integration" && !report[view]) loadReport(view);
+  }, [runId, view, report, loadReport]);
 
   const summaryDoc = useMemo(
     () => (documents || []).find(isExecutiveSummary) || null,
@@ -137,9 +173,15 @@ export default function AlertReportPreviewPage() {
         // Alert titles are the raw alert body — keep the hero to one line.
         title={shortTitle(summaryDoc?.title) || "Alert report list"}
         description={
-          `${documents.length} document${documents.length === 1 ? "" : "s"} — 1 executive summary + ` +
-          `${indicatorDocs.length} indicator${indicatorDocs.length === 1 ? "" : "s"}. ` +
-          "This is the exact JSON array served by format=report."
+          view === "integration"
+            ? `${documents.length} document${documents.length === 1 ? "" : "s"} — 1 executive summary + ` +
+              `${indicatorDocs.length} indicator${indicatorDocs.length === 1 ? "" : "s"}. ` +
+              "This is the exact JSON array served by format=report."
+            : view === "board"
+            ? "A one-page brief for a non-technical reader: what happened, what was at risk, " +
+              "what the platform established and what needs deciding. No references, hashes or placeholders."
+            : "The full technical record: alert details, the written assessment, every hypothesis and " +
+              "the checks run against it, each indicator and what each source returned, and the scope of the evidence."
         }
         tone={summaryDoc?.overall_verdict === "malicious" ? "danger" : "info"}
         stats={
@@ -158,18 +200,62 @@ export default function AlertReportPreviewPage() {
             <button onClick={() => router.push(`/alert-investigations/${runId}`)} style={buttonStyle}>
               Back to run
             </button>
-            <a
-              href={alertInvestigationExportUrl(runId, { format: "report" })}
-              style={{ ...buttonStyle, textDecoration: "none", display: "inline-block" }}
+            {view === "integration" ? (
+              <a
+                href={alertInvestigationExportUrl(runId, { format: "report" })}
+                style={{ ...buttonStyle, textDecoration: "none", display: "inline-block" }}
+              >
+                Download this JSON
+              </a>
+            ) : (
+              <a
+                href={alertInvestigationPdfUrl(runId, view)}
+                style={{
+                  ...buttonStyle,
+                  textDecoration: "none",
+                  display: "inline-block",
+                  borderColor: "#4f6ef7",
+                  color: "#4f6ef7",
+                }}
+              >
+                Download PDF
+              </a>
+            )}
+            <button
+              onClick={() => {
+                load();
+                if (view !== "integration") loadReport(view);
+              }}
+              style={buttonStyle}
             >
-              Download this JSON
-            </a>
-            <button onClick={load} style={buttonStyle}>
               Refresh
             </button>
           </div>
         }
       />
+
+      {/* Which document. Three readers: a board, a responding analyst, and
+          another platform. The first two get a document; the third gets the
+          array it has always got. */}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        {([
+          ["board", "Board brief"],
+          ["analyst", "Analyst report"],
+          ["integration", "Integration payload (JSON)"],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setView(key)}
+            style={{
+              ...buttonStyle,
+              borderColor: view === key ? "#4f6ef7" : "var(--border)",
+              color: view === key ? "#4f6ef7" : "var(--text-dim)",
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
       {coverage.running > 0 && (
         <ConsoleModule title="Still collecting" tone="warning" compact>
@@ -180,7 +266,23 @@ export default function AlertReportPreviewPage() {
         </ConsoleModule>
       )}
 
-      {summaryDoc && (
+      {view !== "integration" && reportError && (
+        <ConsoleModule title="Report unavailable" tone="danger" compact>
+          <div style={{ fontSize: 13, color: "#f07050", fontFamily: "var(--font-sans)" }}>
+            {reportError}
+          </div>
+        </ConsoleModule>
+      )}
+
+      {view !== "integration" && !reportError && !report[view] && (
+        <div style={{ color: "var(--text-dim)", fontFamily: "var(--font-sans)", padding: 20 }}>
+          Building the {view === "board" ? "board brief" : "analyst report"}…
+        </div>
+      )}
+
+      {view !== "integration" && report[view] && <ReportDocument doc={report[view]} />}
+
+      {view === "integration" && summaryDoc && (
         <ExecutiveSummaryCard
           doc={summaryDoc}
           index={0}
@@ -189,7 +291,7 @@ export default function AlertReportPreviewPage() {
         />
       )}
 
-      {eventDocs.map((doc, i) => (
+      {view === "integration" && eventDocs.map((doc, i) => (
         <ConsoleModule
           key={`event:${i}`}
           title="Endpoint event"
@@ -201,7 +303,7 @@ export default function AlertReportPreviewPage() {
         </ConsoleModule>
       ))}
 
-      {indicatorDocs.map((doc, i) => {
+      {view === "integration" && indicatorDocs.map((doc, i) => {
         const index = eventDocs.length + i + 1;
         return (
           <IndicatorCard

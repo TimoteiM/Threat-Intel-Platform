@@ -2597,8 +2597,13 @@ export interface AlertAnalysisPreflightStage {
   key: "log_context" | "extraction" | "collectors";
   label: string;
   status: "pending" | "running" | "complete" | "empty" | "skipped" | "failed";
-  /** One line about what the stage produced, e.g. "598 event(s), window complete". */
-  detail?: string;
+  /**
+   * One line about what the stage produced, e.g. "598 event(s), window
+   * complete". Explicitly nullable: the backend publishes `detail: null` for a
+   * stage that has not finished, and a type that only allowed `undefined`
+   * described a payload the API does not send.
+   */
+  detail?: string | null;
   duration_ms?: number | null;
 }
 
@@ -2624,4 +2629,126 @@ export interface AlertAnalysisLoop {
   model_calls?: number;
   tests_run?: number;
   tests_unanswerable?: number;
+}
+
+
+/* ── the alert report document ─────────────────────────────────────────────
+ *
+ * Mirrors `alert_report_document_service.build_report_document`. The preview
+ * page and the PDF render the same model, so a section added on the backend
+ * appears in both or neither — the alternative is a preview that disagrees
+ * with its own download.
+ */
+
+export type ReportAudienceKind = "board" | "analyst";
+
+/** A value that is not there, with why. Never rendered as an empty cell. */
+export interface ReportAbsent {
+  absent: true;
+  reason: string;
+}
+
+export interface ReportKeyValue {
+  label: string;
+  value: string | null;
+  absent_reason: string | null;
+}
+
+export interface ReportScoredHypothesis {
+  round?: number | null;
+  id: string;
+  statement: string;
+  stance?: string | null;
+  score: string;
+  because?: string | null;
+}
+
+export interface ReportTest {
+  question: string;
+  role?: string | null;
+  status?: string | null;
+  answer?: string | null;
+  scope?: string | null;
+}
+
+export interface ReportRound {
+  ordinal?: number | null;
+  hypotheses: ReportScoredHypothesis[];
+  tests: ReportTest[];
+}
+
+export interface ReportIndicatorFinding {
+  source: string;
+  summary: string;
+  severity?: string | null;
+}
+
+export interface ReportIndicator {
+  value: string;
+  type: string;
+  status?: string | null;
+  classification?: string | null;
+  risk_score?: number | null;
+  reasons: string[];
+  sources_checked: string[];
+  findings: ReportIndicatorFinding[];
+  errors: string[];
+}
+
+export interface ReportTechnique {
+  id: string;
+  name: string;
+  tactic?: string | null;
+  status?: string | null;
+  explanation?: string | null;
+}
+
+export interface ReportSection {
+  id: string;
+  title: string;
+  kind: "prose" | "markdown" | "keyvalue" | "list" | "rounds" | "indicators" | "attack";
+  note?: string | null;
+  body:
+    | ReportAbsent
+    | string
+    | string[]
+    | ReportKeyValue[]
+    | ReportRound[]
+    | ReportIndicator[]
+    | ReportTechnique[];
+}
+
+export interface AlertReportRendered {
+  schema_version: string;
+  document_type: "alert_report";
+  audience: ReportAudienceKind;
+  header: {
+    document_title: string;
+    audience: string;
+    detection: string;
+    host?: string | null;
+    account?: string | null;
+    event_time: string;
+    generated_at: string;
+    run_id: string;
+    reference?: string | null;
+  };
+  verdict: {
+    classification: string;
+    color: string;
+    confidence?: string | null;
+    basis: string;
+    others: { label: string; verdict: string; confidence?: string | null }[];
+    disagreement?: string | null;
+  };
+  /** Present only when the written analysis behind the report is incomplete. */
+  integrity?: {
+    severity: string;
+    title: string;
+    detail: string;
+    sections_present?: number | null;
+    sections_required?: number | null;
+  } | null;
+  sections: ReportSection[];
+  confidentiality: string;
 }

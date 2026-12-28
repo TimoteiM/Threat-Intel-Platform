@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ doc.header.document_title }} — {{ doc.header.detection }}</title>
+  <style>
+    /* A4 and the running furniture, matching soc_report.html so a run's alert
+       report and its indicator reports do not read as two products. */
+    @page {
+      size: A4;
+      margin: 20mm 16mm 20mm 16mm;
+      @top-left {
+        content: "{{ doc.header.document_title }}";
+        font-size: 8px; color: #64748b; font-family: Arial, sans-serif;
+        letter-spacing: .08em; text-transform: uppercase;
+      }
+      @top-right {
+        content: "{{ doc.header.detection|truncate(58, true, '…') }}";
+        font-size: 8px; color: #64748b; font-family: Arial, sans-serif;
+      }
+      @bottom-left {
+        content: "{{ doc.confidentiality }}";
+        font-size: 8px; color: #64748b; font-family: Arial, sans-serif;
+      }
+      @bottom-right {
+        content: "Page " counter(page) " of " counter(pages);
+        font-size: 8px; color: #64748b; font-family: Arial, sans-serif;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; color: #172033; background: #fff;
+      font-family: Arial, Helvetica, sans-serif;
+      font-size: 10.5px; line-height: 1.5;
+    }
+    h1, h2, h3, h4, p { margin: 0; }
+    .mono { font-family: "Courier New", monospace; word-break: break-word; }
+    .muted { color: #64748b; }
+    .small { font-size: 9px; }
+
+    /* ── cover block ───────────────────────────────────────────────────── */
+    .cover { border-bottom: 2px solid #172033; padding-bottom: 12px; margin-bottom: 16px; }
+    .eyebrow {
+      font-size: 8.5px; letter-spacing: .14em; text-transform: uppercase;
+      color: #64748b; margin-bottom: 6px;
+    }
+    .cover h1 { font-size: 19px; line-height: 1.25; margin-bottom: 8px; }
+    .cover-meta { display: table; width: 100%; margin-top: 10px; }
+    .cover-meta .row { display: table-row; }
+    .cover-meta .cell {
+      display: table-cell; padding: 2px 14px 2px 0; vertical-align: top;
+      font-size: 9.5px; width: 25%;
+    }
+    .cover-meta .k {
+      display: block; font-size: 8px; letter-spacing: .08em;
+      text-transform: uppercase; color: #64748b;
+    }
+
+    /* ── verdict ───────────────────────────────────────────────────────── */
+    .verdict {
+      border-left: 4px solid {{ doc.verdict.color }};
+      background: #f7f9fc; padding: 11px 14px; margin-bottom: 16px;
+    }
+    .verdict-word {
+      font-size: 16px; font-weight: bold; letter-spacing: .04em;
+      color: {{ doc.verdict.color }};
+    }
+    .verdict-basis { font-size: 9.5px; color: #475569; margin-top: 3px; }
+    .verdict-others { margin-top: 8px; font-size: 9px; color: #475569; }
+    .verdict-others span.v { font-weight: bold; }
+    .disagree {
+      margin-top: 8px; padding: 7px 9px; background: #fff;
+      border: 1px solid #e2e8f0; font-size: 9px; color: #172033;
+    }
+    .disagree b { color: #c0392b; }
+
+    /* ── sections ──────────────────────────────────────────────────────── */
+    .integrity {
+      border: 1.5px solid #c0392b; background: #fdf3f2;
+      padding: 9px 12px; margin-bottom: 16px; font-size: 9.5px;
+    }
+    .integrity-title {
+      font-weight: bold; color: #c0392b; text-transform: uppercase;
+      letter-spacing: .06em; font-size: 9px; margin-bottom: 3px;
+    }
+
+    section { margin-bottom: 15px; page-break-inside: avoid; }
+    section.long { page-break-inside: auto; }
+    section > h2 {
+      font-size: 11.5px; text-transform: uppercase; letter-spacing: .07em;
+      border-bottom: 1px solid #cbd5e1; padding-bottom: 3px; margin-bottom: 7px;
+    }
+    .note { font-size: 9px; color: #64748b; font-style: italic; margin-bottom: 6px; }
+    .absent {
+      font-size: 9.5px; color: #64748b; background: #f8fafc;
+      border: 1px dashed #cbd5e1; padding: 7px 9px;
+    }
+
+    table { width: 100%; border-collapse: collapse; }
+    td, th { padding: 4px 7px; vertical-align: top; border-bottom: 1px solid #eef2f7; }
+    th { text-align: left; font-size: 8.5px; text-transform: uppercase;
+         letter-spacing: .06em; color: #64748b; background: #f8fafc; }
+    td.k { width: 31%; color: #475569; }
+    td.missing { color: #94a3b8; font-style: italic; }
+
+    ul { margin: 0; padding-left: 16px; }
+    li { margin-bottom: 4px; }
+
+    .pill {
+      display: inline-block; padding: 1px 6px; border-radius: 8px;
+      font-size: 8px; text-transform: uppercase; letter-spacing: .06em;
+      border: 1px solid currentColor;
+    }
+    .s-supported { color: #2e8b57; }
+    .s-refuted   { color: #c0392b; }
+    .s-weakened  { color: #d08b26; }
+    .s-untested  { color: #64748b; }
+    .s-answered     { color: #2e8b57; }
+    .s-unanswerable { color: #64748b; }
+
+    .round { border: 1px solid #e2e8f0; padding: 9px 11px; margin-bottom: 9px; }
+    .round h3 { font-size: 10px; text-transform: uppercase; letter-spacing: .07em;
+                color: #64748b; margin-bottom: 6px; }
+    .hyp { margin-bottom: 6px; }
+    .hyp .why { font-size: 9px; color: #475569; margin-top: 2px; }
+    .test { margin-bottom: 7px; padding-left: 9px; border-left: 2px solid #e2e8f0; }
+    .test .q { font-size: 9.5px; }
+    .test .a { font-size: 9px; color: #475569; margin-top: 2px; white-space: pre-wrap; }
+
+    .ind { border: 1px solid #e2e8f0; padding: 9px 11px; margin-bottom: 9px; }
+    .ind-head { display: flex; justify-content: space-between; align-items: baseline; }
+    .ind-value { font-size: 11px; font-weight: bold; }
+
+    /* The analyst narrative arrives as markdown. Its own headings are stepped
+       down so they sit under the section heading rather than competing. */
+    .narrative h1, .narrative h2 { font-size: 10.5px; text-transform: none;
+      letter-spacing: 0; border: 0; margin: 9px 0 3px; padding: 0; }
+    .narrative h3 { font-size: 10px; margin: 7px 0 2px; }
+    .narrative p { margin-bottom: 5px; }
+    .narrative table { margin: 5px 0 8px; }
+    .narrative code { font-family: "Courier New", monospace; font-size: 9.5px; }
+    .narrative pre { background: #f8fafc; border: 1px solid #e2e8f0; padding: 6px;
+      white-space: pre-wrap; word-break: break-word; font-size: 9px; }
+  </style>
+</head>
+<body>
+
+{% macro absent(body) %}
+  <div class="absent">Not available — {{ body.reason }}</div>
+{% endmacro %}
+
+<div class="cover">
+  <div class="eyebrow">{{ doc.header.document_title }}</div>
+  <h1>{{ doc.header.detection }}</h1>
+  <div class="cover-meta">
+    <div class="row">
+      <div class="cell"><span class="k">System</span>{{ doc.header.host or "—" }}</div>
+      <div class="cell"><span class="k">Account</span>{{ doc.header.account or "not carried by the alert" }}</div>
+      <div class="cell"><span class="k">Event time</span>{{ doc.header.event_time or "—" }}</div>
+      <div class="cell"><span class="k">Report generated</span>{{ doc.header.generated_at }}</div>
+    </div>
+    <div class="row">
+      <div class="cell"><span class="k">Reference</span>{{ doc.header.reference or "—" }}</div>
+      <div class="cell" style="width:75%"><span class="k">Run</span><span class="mono small">{{ doc.header.run_id }}</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="verdict">
+  <div class="verdict-word">
+    {{ doc.verdict.classification }}{% if doc.verdict.confidence %} <span style="font-size:10px;font-weight:normal;">— {{ doc.verdict.confidence }} confidence</span>{% endif %}
+  </div>
+  <div class="verdict-basis">This is {{ doc.verdict.basis }}.</div>
+  {% if doc.verdict.others %}
+    <div class="verdict-others">
+      {% for other in doc.verdict.others %}
+        {{ other.label }}: <span class="v">{{ other.verdict }}</span>{% if not loop.last %} · {% endif %}
+      {% endfor %}
+    </div>
+  {% endif %}
+  {% if doc.verdict.disagreement %}
+    <div class="disagree"><b>Read these together.</b> {{ doc.verdict.disagreement }}</div>
+  {% endif %}
+</div>
+
+{% if doc.integrity %}
+  <div class="integrity">
+    <div class="integrity-title">{{ doc.integrity.title }}</div>
+    <div>{{ doc.integrity.detail }}</div>
+  </div>
+{% endif %}
+
+{% for section in doc.sections %}
+  <section{% if section.kind in ("markdown", "rounds", "indicators") %} class="long"{% endif %}>
+    <h2>{{ section.title }}</h2>
+    {% if section.note %}<div class="note">{{ section.note }}</div>{% endif %}
+
+    {% if section.body.absent is defined and section.body.absent %}
+      {{ absent(section.body) }}
+
+    {% elif section.kind == "prose" %}
+      <div class="narrative">{{ section.body | md }}</div>
+
+    {% elif section.kind == "markdown" %}
+      <div class="narrative">{{ section.body | md }}</div>
+
+    {% elif section.kind == "keyvalue" %}
+      <table>
+        {% for row in section.body %}
+          <tr>
+            <td class="k">{{ row.label }}</td>
+            {% if row.value %}
+              <td>{{ row.value }}</td>
+            {% else %}
+              <td class="missing">{{ row.absent_reason or "not recorded" }}</td>
+            {% endif %}
+          </tr>
+        {% endfor %}
+      </table>
+
+    {% elif section.kind == "list" %}
+      <ul>{% for item in section.body %}<li>{{ item | md_inline }}</li>{% endfor %}</ul>
+
+    {% elif section.kind == "rounds" %}
+      {% for round in section.body %}
+        <div class="round">
+          <h3>Round {{ round.ordinal }}</h3>
+          {% for hypothesis in round.hypotheses %}
+            <div class="hyp">
+              <span class="pill s-{{ hypothesis.score }}">{{ hypothesis.score }}</span>
+              <span class="small muted">{{ hypothesis.id }}{% if hypothesis.stance %} · {{ hypothesis.stance }}{% endif %}</span>
+              <div>{{ hypothesis.statement }}</div>
+              {% if hypothesis.because %}<div class="why">{{ hypothesis.because }}</div>{% endif %}
+            </div>
+          {% endfor %}
+          {% for test in round.tests %}
+            <div class="test">
+              <div class="q">
+                <span class="pill s-{{ test.status }}">{{ test.status }}</span>
+                {% if test.role %}<span class="small muted">{{ test.role }}</span>{% endif %}
+                {{ test.question }}
+              </div>
+              {% if test.answer %}<div class="a">{{ test.answer }}</div>
+              {% elif test.scope %}<div class="a">Not answered. {{ test.scope }}</div>
+              {% else %}<div class="a muted">Not answered, and no source was recorded for it.</div>{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      {% endfor %}
+
+    {% elif section.kind == "indicators" %}
+      {% for indicator in section.body %}
+        <div class="ind">
+          <div class="ind-head">
+            <span class="ind-value mono">{{ indicator.value }}</span>
+            <span>
+              {% if indicator.classification %}
+                <span class="pill" style="color:{{ verdict_color(indicator.classification) }}">{{ indicator.classification }}</span>
+              {% endif %}
+              {% if indicator.risk_score is not none %}<span class="small muted">risk {{ indicator.risk_score }}</span>{% endif %}
+            </span>
+          </div>
+          <div class="small muted">{{ indicator.type }}{% if indicator.status %} · {{ indicator.status }}{% endif %}</div>
+          {% if indicator.findings %}
+            <table style="margin-top:5px">
+              <tr><th>Source</th><th>What it returned</th></tr>
+              {% for finding in indicator.findings %}
+                <tr><td class="k">{{ finding.source }}</td><td>{{ finding.summary }}</td></tr>
+              {% endfor %}
+            </table>
+          {% else %}
+            <div class="absent" style="margin-top:5px">
+              No source returned a finding for this indicator.
+              {% if indicator.sources_checked %}{{ indicator.sources_checked|length }} source(s) were asked.{% endif %}
+            </div>
+          {% endif %}
+          {% if indicator.reasons %}
+            <div class="small" style="margin-top:5px"><b>Why this rating:</b>
+              <ul>{% for reason in indicator.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>
+            </div>
+          {% endif %}
+          {% if indicator.errors %}
+            <div class="small" style="margin-top:4px; color:#c0392b">
+              Source failures: {{ indicator.errors|join("; ") }}
+            </div>
+          {% endif %}
+        </div>
+      {% endfor %}
+
+    {% elif section.kind == "attack" %}
+      <table>
+        <tr><th>Technique</th><th>Tactic</th><th>Evidence</th></tr>
+        {% for technique in section.body %}
+          <tr>
+            <td><span class="mono">{{ technique.id }}</span> {{ technique.name }}</td>
+            <td>{{ technique.tactic or "—" }}</td>
+            <td>
+              <span class="pill s-{{ 'supported' if technique.status == 'corroborated' else 'untested' }}">{{ technique.status or "unchecked" }}</span>
+              {% if technique.explanation %}<div class="small muted">{{ technique.explanation }}</div>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </table>
+    {% endif %}
+  </section>
+{% endfor %}
+
+</body>
+</html>

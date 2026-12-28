@@ -71,6 +71,8 @@ from app.services.alert_payload_service import (
     looks_like_siem_alert,
     normalize_alert_payload,
 )
+from app.services import alert_report_render_service
+from app.services.alert_report_document_service import build_report_document
 from app.services.alert_report_export_service import build_documents, investigation_ids_in
 from app.services.alert_correlation_service import case_for_run
 from app.services.alert_field_service import (
@@ -2216,6 +2218,63 @@ async def get_alert_investigation(
     return await _hydrated_run_payload(db, run)
 
 
+@router.get("/{run_id}/document")
+async def alert_investigation_document(
+    db: DBSession,
+    run_id: str = FastAPIPath(...),
+    audience: str = Query(default="analyst", pattern="^(board|analyst)$"),
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """The run as a report document, for one audience.
+
+    The same model `/export/pdf` renders, served as JSON so the preview page
+    shows the document that will be exported rather than a second rendering of
+    the same run. Two views built from two models is how a preview comes to
+    disagree with its own download.
+    """
+    run = await _get_run_scoped(db, run_id, request)
+    payload = await _hydrated_run_payload(db, run)
+    return build_report_document(payload, audience=audience)
+
+
+@router.get("/{run_id}/export/pdf")
+async def export_alert_investigation_pdf(
+    db: DBSession,
+    run_id: str = FastAPIPath(...),
+    audience: str = Query(default="analyst", pattern="^(board|analyst)$"),
+    download: bool = True,
+    request: Request = None,  # type: ignore[assignment]
+) -> Response:
+    """The run as a PDF: `audience=board` for a one-page brief, `analyst` for
+    the full record.
+
+    Rendered from the same document model the `/document` endpoint serves, with
+    the same WeasyPrint stack as the per-investigation SOC report, so this
+    platform has one PDF pipeline rather than two.
+    """
+    run = await _get_run_scoped(db, run_id, request)
+    payload = await _hydrated_run_payload(db, run)
+    document = build_report_document(payload, audience=audience)
+
+    try:
+        pdf_bytes = alert_report_render_service.render_pdf(document)
+    except ImportError as exc:
+        # Said plainly rather than served as a broken download: a zero-byte
+        # file the browser calls corrupt is the worst of both.
+        raise HTTPException(
+            status_code=503,
+            detail=f"PDF rendering is unavailable on this deployment: {exc}",
+        ) from exc
+
+    disposition = "attachment" if download else "inline"
+    filename = alert_report_render_service.filename_for(document)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
+
+
 @router.get("/{run_id}/export")
 async def export_alert_investigation(
     db: DBSession,
@@ -2767,6 +2826,37 @@ def _validated_alert_body(value: str) -> str:
     return alert_body
 
 
+def _with_row_metadata(
+    payload: dict[str, Any], run: AlertBodyInvestigationRun
+) -> dict[str, Any]:
+    """Fold the row's own columns into a payload built from `result_json`.
+
+    One implementation, called from both `_run_payload` and the hydrating path,
+    which re-applied it after persisting: two copies of this drift, and the
+    second one is the stale one.
+
+    The alert's identity columns are included under their own names, which
+    collide with nothing in `result_json` — no completed run carries an
+    `entity_host` or `detection_name` key. The report document falls back to
+    them when the nested `entity`/`alert_fields` copy was never written, which
+    is 2,493 of 29,387 completed runs for the host alone; see
+    `alert_report_document_service.alert_identity`. `event_time` is the one
+    name that does collide, so the stored value keeps precedence and the
+    column only fills a gap.
+    """
+    payload.update(_list_item(run))
+    payload["alert_body"] = run.alert_body
+    payload["context"] = run.context
+    payload["entity_host"] = run.entity_host
+    payload["entity_user"] = run.entity_user
+    payload["detection_name"] = run.detection_name
+    payload["detection_rule_name"] = run.detection_rule_name
+    payload["event_time"] = payload.get("event_time") or (
+        run.event_time.isoformat() if run.event_time else None
+    )
+    return payload
+
+
 def _run_payload(run: AlertBodyInvestigationRun) -> dict[str, Any]:
     """The run as the API serves it — result JSON plus the row's own metadata."""
     payload = dict(run.result_json or {})
@@ -2776,9 +2866,7 @@ def _run_payload(run: AlertBodyInvestigationRun) -> dict[str, Any]:
     if reports and not payload.get("reports"):
         ai_report = payload.get("ai_report")
         payload["reports"] = ([ai_report] if ai_report else []) + reports
-    payload.update(_list_item(run))
-    payload["alert_body"] = run.alert_body
-    payload["context"] = run.context
+    _with_row_metadata(payload, run)
     # One implementation of "what the sources found", shared by the run view, the
     # report preview and the export.
     payload["indicator_summary"] = build_indicator_summary(reports)
@@ -2824,10 +2912,7 @@ async def _hydrated_run_payload(db: DBSession, run: AlertBodyInvestigationRun) -
         logger.warning("Could not persist hydrated alert run %s: %s", run.id, exc)
         await db.rollback()
 
-    payload.update(_list_item(run))
-    payload["alert_body"] = run.alert_body
-    payload["context"] = run.context
-    return payload
+    return _with_row_metadata(payload, run)
 
 
 def _export_slug(run: AlertBodyInvestigationRun) -> str:
