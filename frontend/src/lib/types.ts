@@ -2593,8 +2593,26 @@ export interface AlertAnalysisLoopRound {
   stages: AlertAnalysisLoopStage[];
 }
 
+export interface AlertAnalysisPreflightStage {
+  key: "log_context" | "extraction" | "collectors";
+  label: string;
+  status: "pending" | "running" | "complete" | "empty" | "skipped" | "failed";
+  /** One line about what the stage produced, e.g. "598 event(s), window complete". */
+  detail?: string;
+  duration_ms?: number | null;
+}
+
 export interface AlertAnalysisLoop {
   status: "running" | "complete" | "failed";
+  /**
+   * The work before the first round — log retrieval, extraction, enrichment —
+   * published as `pending` the moment the run starts. This is what makes the
+   * panel exist from the first poll instead of appearing a third of the way
+   * through the wait.
+   */
+  preflight?: AlertAnalysisPreflightStage[];
+  /** Set when ALERT_ANALYSIS_LOOP_ENABLED is off: the stages above still ran. */
+  disabled?: boolean;
   started_at?: string;
   finished_at?: string;
   error?: string;

@@ -62,15 +62,34 @@ def _live_task_ids() -> set[str] | None:
         # timeout is paid three times. Kept short: the replies are local and this
         # runs every three minutes forever.
         inspector = celery_app.control.inspect(timeout=2)
-        active = inspector.active() or {}
-        reserved = inspector.reserved() or {}
-        scheduled = inspector.scheduled() or {}
+        active = inspector.active()
+        reserved = inspector.reserved()
+        scheduled = inspector.scheduled()
     except Exception as exc:
         logger.warning("Could not inspect workers for stuck-run recovery: %s", exc)
         return None
 
+    # Celery returns None when no reply arrived inside the timeout, and
+    # {'worker@host': []} when a worker replied that it is holding nothing.
+    # Those are the two states this whole module turns on, and `or {}` used to
+    # collapse them: a timed-out inspect became "every worker is idle", the
+    # ping below still answered (it is served by the control thread, which stays
+    # responsive while the pool is saturated), and the sweep then re-queued
+    # every run in flight for more than MIN_AGE_SECONDS. That is the one
+    # outcome the docstring above says must never happen. A busy pool is
+    # exactly when these broadcasts are slowest to be answered, so the failure
+    # arrives precisely when there is most work to duplicate.
+    if active is None or reserved is None or scheduled is None:
+        logger.warning(
+            "Worker inspect went unanswered (active=%s reserved=%s scheduled=%s) "
+            "— skipping recovery sweep",
+            active is not None, reserved is not None, scheduled is not None,
+        )
+        return None
+
     if not active and not reserved and not scheduled:
-        # No worker answered at all — distinct from workers answering "idle".
+        # Every worker replied, and all of them are idle. Confirm somebody is
+        # actually out there before treating "idle" as the truth about a run.
         if not celery_app.control.ping(timeout=3):
             logger.warning("No Celery worker responded to ping — skipping recovery sweep")
             return None

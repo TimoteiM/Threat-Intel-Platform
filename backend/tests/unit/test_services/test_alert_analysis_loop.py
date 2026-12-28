@@ -532,3 +532,69 @@ class TestATestMustReturnEvidence:
         test = state["rounds"][0]["stages"][2]["tests"][0]
         assert test["status"] == "answered"
         assert "negative answer" in test["answer"]
+
+
+class TestTheViewExistsBeforeTheWorkDoes:
+    """**What "only shown after the result" meant.**
+
+    Measured on two real runs: the loop began 17 and 19 seconds after the run
+    did, and until it began the payload had no `analysis_loop` key at all. So
+    for the first fifth of the wait the page had nothing to render, and the
+    panel appeared rather than filled — which is indistinguishable, from the
+    analyst's side, from it only arriving at the end.
+    """
+
+    def test_a_fresh_state_declares_every_preflight_stage_as_pending(self):
+        state = loop.new_state()
+        assert [s["key"] for s in state["preflight"]] == [
+            "log_context", "extraction", "collectors"
+        ]
+        assert {s["status"] for s in state["preflight"]} == {"pending"}
+        assert state["status"] == "running"
+        assert state["rounds"] == []
+
+    def test_a_fresh_state_is_publishable_before_anything_has_run(self):
+        """It has to survive the same JSON round-trip the finished state does,
+        or the first write of every run fails silently in the writer's guard."""
+        import json
+
+        assert json.loads(json.dumps(loop.new_state()))["status"] == "running"
+
+    def test_marking_a_stage_publishes_immediately(self):
+        seen = []
+        state = loop.new_state()
+        loop.mark_preflight(state, "log_context", "complete",
+                            detail="598 event(s)", emit=seen.append)
+        assert len(seen) == 1
+        stage = next(s for s in state["preflight"] if s["key"] == "log_context")
+        assert stage["status"] == "complete"
+        assert stage["detail"] == "598 event(s)"
+
+    def test_marking_an_unknown_stage_is_a_no_op_not_a_crash(self):
+        state = loop.new_state()
+        loop.mark_preflight(state, "not_a_stage", "complete")
+        assert {s["status"] for s in state["preflight"]} == {"pending"}
+
+    def test_marking_with_no_state_does_nothing(self):
+        """The pipeline calls this unconditionally; a run with progress
+        switched off must not pay an exception for it."""
+        loop.mark_preflight(None, "extraction", "complete")
+
+    def test_the_rounds_append_to_the_published_state_rather_than_replacing_it(self):
+        """The analyst has already watched the preflight stages finish. A loop
+        that built a fresh state would blank them mid-run."""
+        state = loop.new_state()
+        loop.mark_preflight(state, "extraction", "complete", detail="2 indicators")
+        returned = _run(_model(_hypotheses(), _verdict()), state=state)
+
+        assert returned is state, "run_loop must fill the state it was given"
+        extraction = next(s for s in state["preflight"] if s["key"] == "extraction")
+        assert extraction["status"] == "complete"
+        assert extraction["detail"] == "2 indicators"
+        assert len(state["rounds"]) == 1
+
+    def test_without_a_state_the_loop_still_builds_its_own(self):
+        """The control: the parameter is an optimisation for the pipeline, not
+        a requirement, and every other test here relies on that."""
+        state = _run(_model(_hypotheses(), _verdict()))
+        assert state["preflight"], "a self-built state still declares its stages"

@@ -451,7 +451,7 @@ export default function AlertInvestigationDetailPage() {
           report yet, and this is the whole of what the analyst has to look at
           during the wait. It stays afterwards as the record of how the
           verdict was reached. */}
-      <AnalysisLoopPanel loop={run.analysis_loop} />
+      <AnalysisLoopPanel loop={run.analysis_loop} runActive={isActive} runStatus={run.status} />
 
       {/* Asked once the run has an answer to judge — measuring the decision
           engine is impossible without the analyst's call on it. */}

@@ -212,12 +212,29 @@ def run_alert_body_investigation_task(
     title = run.title
     _update_run(parsed_id, status="processing")
 
+    # **Published before any work starts.** The page polls this run every four
+    # seconds; until this existed its first several polls returned a payload
+    # with no `analysis_loop` key, so the panel appeared only once the loop
+    # did — 17 to 19 seconds in on two measured runs, which is why it read as
+    # "only shown after the result". Now the view exists first and fills in.
+    from app.services import alert_analysis_loop as _loop
+    loop_progress = _loop_progress_writer(parsed_id)
+    loop_state = _loop.new_state()
+    loop_progress(loop_state)
+
     try:
         # Before the analyst, not after. Retrieving the window afterwards is
         # what left every verdict written without the logs beside it — the same
         # ordering mistake the CAPE sandbox made, and with the same symptom: a
         # populated panel next to a conclusion that never read it.
+        _loop.mark_preflight(loop_state, "log_context", "running", emit=loop_progress)
         log_context, log_row_id = _collect_log_context(parsed_id, run)
+        _loop.mark_preflight(
+            loop_state, "log_context",
+            _log_context_stage_status(log_context),
+            detail=_log_context_detail(log_context),
+            emit=loop_progress,
+        )
 
         payload = run_alert_body_investigation(
             alert_body=alert_body,
@@ -253,7 +270,8 @@ def run_alert_body_investigation_task(
             event_time=run.event_time,
             # Publishes each stage onto the run as it finishes, so the
             # page polling this run shows the work instead of a spinner.
-            loop_progress=_loop_progress_writer(parsed_id),
+            loop_progress=loop_progress,
+            loop_state=loop_state,
         )
         summary = payload.get("summary") or {}
         # The sender's own reference travels with the run, so their callback and
@@ -487,3 +505,67 @@ def _record_alert_investigation(run_uuid: uuid.UUID, payload: dict, run: Any) ->
             persist_sync(recorder, db, verdict=verdict)
     except Exception:  # noqa: BLE001
         logger.exception("investigation record not written for alert %s", run_uuid)
+
+
+#: The collector's own status word, mapped to the progress view's vocabulary.
+#:
+#: Mapped rather than inferred from a count, because inferring is what broke
+#: the first version: it read `events_found`, which the stored block does not
+#: carry — the key is `log_count` — so a window holding 598 events displayed
+#: as "empty" on every run. The collector already says which of its five
+#: outcomes it was; asking it beats deriving it from a field that may not be
+#: the one it writes.
+_LOG_CONTEXT_STAGE_STATUS: dict[str, str] = {
+    "collected": "complete",
+    "partial": "complete",
+    "empty": "empty",
+    "skipped": "skipped",
+    "unavailable": "failed",
+    "failed": "failed",
+    "boundary_unavailable": "failed",
+}
+
+
+def _log_context_stage_status(log_context: dict[str, Any] | None) -> str:
+    """Where log retrieval got to, for the progress view.
+
+    An unmapped status becomes `failed` rather than `complete`: a word this
+    code does not recognise is not evidence that the step worked.
+    """
+    status = str((log_context or {}).get("status") or "unavailable")
+    return _LOG_CONTEXT_STAGE_STATUS.get(status, "failed")
+
+
+def _log_event_count(log_context: dict[str, Any] | None) -> int | None:
+    """How many events were retrieved, under either spelling.
+
+    `log_count` is what the stored block carries and `events_found` is what
+    the in-flight dict has used; reading one and getting `None` is how 598
+    events came to render as nothing.
+    """
+    ctx = log_context or {}
+    for key in ("log_count", "events_found"):
+        value = ctx.get(key)
+        if isinstance(value, int):
+            return value
+    return None
+
+
+def _log_context_detail(log_context: dict[str, Any] | None) -> str:
+    """One line about what log retrieval produced, for the progress view.
+
+    Says which of the four outcomes it was rather than only a count: a run
+    that found nothing and a run that could not look are different facts, and
+    the panel is the place an analyst reads them during the wait.
+    """
+    ctx = log_context or {}
+    status = str(ctx.get("status") or "unavailable")
+    found = _log_event_count(ctx)
+    if status in ("collected", "partial") and found is not None:
+        window = "window complete" if (ctx.get("window") or {}).get("complete") else "window still open"
+        return f"{found} event(s), {window}"
+    if status == "empty":
+        return "the window held nothing"
+    if status == "skipped":
+        return str(ctx.get("reason") or "skipped")
+    return str(ctx.get("reason") or "the log store could not be read")

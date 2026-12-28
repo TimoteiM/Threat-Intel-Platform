@@ -28,6 +28,7 @@
 import React from "react";
 import type {
   AlertAnalysisLoop,
+  AlertAnalysisPreflightStage,
   AlertAnalysisLoopRound,
   AlertAnalysisLoopStage,
   AlertAnalysisTest,
@@ -216,6 +217,33 @@ function Stage({ stage }: { stage: AlertAnalysisLoopStage }) {
   );
 }
 
+function Preflight({ stages }: { stages: AlertAnalysisPreflightStage[] }) {
+  return (
+    <div
+      style={{
+        borderLeft: "2px solid var(--border)",
+        paddingLeft: 14,
+        margin: "12px 0",
+      }}
+    >
+      {stages.map((s) => (
+        <div key={s.key} style={{ margin: "8px 0" }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+            <Mark status={s.status} />
+            <strong style={{ fontSize: 13 }}>{s.label}</strong>
+            <Duration ms={s.duration_ms} />
+          </div>
+          {s.detail ? (
+            <div style={{ margin: "2px 0 0 18px", fontSize: 13, color: DIM }}>
+              {s.detail}
+            </div>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function Round({ round }: { round: AlertAnalysisLoopRound }) {
   return (
     <div
@@ -237,10 +265,55 @@ function Round({ round }: { round: AlertAnalysisLoopRound }) {
 
 export default function AnalysisLoopPanel({
   loop,
+  runActive = false,
+  runStatus = null,
 }: {
   loop?: AlertAnalysisLoop | null;
+  /**
+   * Whether the run itself is still going. The loop finishes before the run
+   * does — measured at 40 to 47 seconds of an 87-second run, with the report
+   * written afterwards — so without this the panel reads "complete" for the
+   * last third of the wait while the page is still working.
+   */
+  runActive?: boolean;
+  /**
+   * The run's own status. Only `queued` is acted on: until a worker picks the
+   * run up there is no loop state to publish, so the panel has nothing — and
+   * nothing is indistinguishable from a feature that is not there. Measured at
+   * 293 seconds on a worker working through a restart backlog, which is a long
+   * time to look broken.
+   */
+  runStatus?: string | null;
 }) {
-  if (!loop || !loop.rounds) return null;
+  // Rendered as soon as the run publishes anything at all. The old guard
+  // required `rounds`, which exists only once the loop starts — so the panel
+  // was absent for the first 17 to 19 seconds of a measured run, which is the
+  // whole of what an analyst sees first.
+  if (!loop) {
+    if (String(runStatus || "").toLowerCase() !== "queued") return null;
+    return (
+      <section
+        style={{
+          border: "1px solid var(--border)",
+          borderRadius: 8,
+          padding: "14px 16px",
+          margin: "16px 0",
+        }}
+      >
+        <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+          <Mark status="running" />
+          <strong style={{ fontSize: 14 }}>Analyse loop</strong>
+          <span style={{ color: DIM, fontSize: 12 }}>queued</span>
+        </div>
+        <div style={{ color: DIM, fontSize: 13, marginLeft: 16, marginTop: 4 }}>
+          Waiting for a worker to pick this run up. Nothing has been asked yet.
+        </div>
+      </section>
+    );
+  }
+  const preflight = loop.preflight || [];
+  const rounds = loop.rounds || [];
+  if (!preflight.length && !rounds.length && loop.status !== "failed") return null;
 
   return (
     <section
@@ -274,9 +347,28 @@ export default function AnalysisLoopPanel({
         </div>
       ) : null}
 
-      {loop.rounds.map((r) => (
+      {preflight.length ? <Preflight stages={preflight} /> : null}
+
+      {rounds.map((r) => (
         <Round key={r.ordinal} round={r} />
       ))}
+
+      {loop.status === "running" && !rounds.length ? (
+        <div style={{ color: DIM, fontSize: 13, marginLeft: 16 }}>
+          Hypotheses start once the evidence above is in.
+        </div>
+      ) : null}
+
+      {runActive && loop.status !== "running" ? (
+        <div style={{ display: "flex", gap: 8, alignItems: "baseline", marginTop: 8 }}>
+          <Mark status="running" />
+          <span style={{ fontSize: 13 }}>
+            {loop.disabled
+              ? "Writing the report…"
+              : "Writing the report from this working…"}
+          </span>
+        </div>
+      ) : null}
 
       {loop.gaps?.length ? (
         <div style={{ marginTop: 10 }}>

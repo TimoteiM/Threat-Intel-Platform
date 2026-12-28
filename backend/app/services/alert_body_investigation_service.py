@@ -184,6 +184,11 @@ def run_alert_body_investigation(
     #: work as it happens. Supplied by the caller because this service holds no
     #: database session — see `alert_analysis_loop.run_loop`.
     loop_progress: Callable[[dict[str, Any]], None] | None = None,
+    #: The progress state the caller has already published. Filled in here as
+    #: the pipeline passes each pre-loop milestone, then handed to the loop,
+    #: so the page shows one view of the whole run instead of a panel that
+    #: appears a third of the way through.
+    loop_state: dict[str, Any] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     reuse_prior_investigations: bool | None = None,
     prior_investigation_lookup: Callable[[list[tuple[str, str]]], dict[str, Any]] | None = None,
@@ -214,8 +219,17 @@ def run_alert_body_investigation(
     timeout = int(collector_timeout or settings.collector_timeout)
     investigation_ref = f"alert-body:{run_id}" if run_id else "alert-body"
 
+    _loop_mark("extraction", "running", loop_state, loop_progress)
     extraction = extract_alert_indicators(alert_body, max_indicators=max_indicators)
     indicators = extraction["indicators"]
+    _loop_mark(
+        "extraction", "complete" if indicators else "empty", loop_state, loop_progress,
+        detail=f"{len(indicators)} indicator(s) from {len(alert_body)} characters",
+    )
+    _loop_mark(
+        "collectors", "running" if indicators else "empty", loop_state, loop_progress,
+        detail=None if indicators else "no indicator was worth collecting on",
+    )
 
     # The exclusion list answers before anything else does. The API applied it
     # too, but the worker re-extracts from the stored body, so without this pass
@@ -347,6 +361,10 @@ def run_alert_body_investigation(
     # The AI runs last, on the alert text *and* what the collectors found. It used
     # to run alongside them, which meant the narrative could name a hash but never
     # say whether anything flagged it. The run takes longer for a better read.
+    _loop_mark(
+        "collectors", "complete" if indicators else "empty", loop_state, loop_progress,
+        detail=f"{len([r for r in reports if r])} report(s)" if indicators else None,
+    )
     indicator_summary = build_indicator_summary(reports)
     ai_report: dict[str, Any] | None = None
     # The exclusion list decides which indicators are worth *collecting on*. It
@@ -415,7 +433,11 @@ def run_alert_body_investigation(
     # alongside them. It is enrichment — `run_loop` traps its own failures and
     # a failed loop leaves `analysis_loop["status"] == "failed"` rather than
     # costing the analysis.
-    analysis_loop: dict[str, Any] = {}
+    # Defaults to the state the page is already showing, not to {}. With the
+    # loop disabled the payload would otherwise overwrite the preflight stages
+    # the analyst watched finish, and the panel would vanish at the end of the
+    # run — the same disappearing act this view was built to stop.
+    analysis_loop: dict[str, Any] = loop_state or {}
     analysis_loop_digest = ""
     if run_ai and getattr(get_settings(), "alert_analysis_loop_enabled", True):
         from app.services import alert_analysis_loop as loop_service
@@ -437,12 +459,21 @@ def run_alert_body_investigation(
             # The run's own boundary, the same one the report and the log
             # digest use. A fresh one would mint tokens nothing can resolve.
             protect=lambda text: _tb.protect_outbound(text, boundary=log_boundary),
+            # The state the page is already showing, so the rounds append to
+            # the preflight stages the analyst watched rather than replacing
+            # them with a fresh skeleton.
+            state=loop_state,
             on_progress=loop_progress,
             max_rounds=int(
                 getattr(get_settings(), "alert_analysis_loop_max_rounds", 2)
             ),
         )
         analysis_loop_digest = loop_service.digest(analysis_loop)
+    elif loop_state:
+        # Disabled, and said so rather than left looking unfinished.
+        loop_state["status"] = "complete"
+        loop_state["disabled"] = True
+        _loop_emit(loop_state, loop_progress)
 
     if run_ai:
         try:
@@ -1527,3 +1558,37 @@ def _loop_playbook_questions(alert_fields: dict[str, Any] | None) -> list[str]:
     except Exception as exc:  # noqa: BLE001
         logger.debug("No playbook questions available for the loop: %s", exc)
         return []
+
+
+def _loop_mark(
+    key: str,
+    status: str,
+    state: dict[str, Any] | None,
+    emit: Callable[[dict[str, Any]], None] | None,
+    *,
+    detail: str | None = None,
+) -> None:
+    """Move a preflight stage of the progress view. Never raises.
+
+    A thin wrapper so the call sites in the pipeline read as one line and
+    carry no import: the pipeline's job is the analysis, and a progress view
+    must never be able to interrupt it.
+    """
+    try:
+        from app.services import alert_analysis_loop as loop_service
+
+        loop_service.mark_preflight(state, key, status, detail=detail, emit=emit)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Progress mark %s failed: %s", key, exc)
+
+
+def _loop_emit(
+    state: dict[str, Any] | None,
+    emit: Callable[[dict[str, Any]], None] | None,
+) -> None:
+    """Publish the progress state. Never raises, for the reason `_loop_mark` gives."""
+    try:
+        if state and emit is not None:
+            emit(state)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Progress emit failed: %s", exc)

@@ -76,6 +76,55 @@ def test_idle_workers_report_an_empty_set(monkeypatch):
     assert rec._live_task_ids() == set()
 
 
+def test_an_unanswered_inspect_is_not_an_idle_worker(monkeypatch):
+    """`None` from inspect means nobody replied. It must not become "all idle".
+
+    Celery's `Inspect._prepare` returns None when no reply arrived inside the
+    timeout, and `{'worker@host': []}` when a worker replied that it holds
+    nothing. This module used to write `inspector.active() or {}`, which made
+    those two the same bytes — and then the ping below answered, because the
+    control thread stays responsive while the pool is saturated, so a timed-out
+    inspect was read as "every worker is idle" and every run in flight for more
+    than MIN_AGE_SECONDS was re-queued underneath itself.
+
+    The ping is deliberately made to succeed here: a sweep that only refuses
+    when the ping also fails is the bug, not the fix.
+    """
+    reachable = _control(
+        _Inspector(active=None, reserved={}, scheduled={}),
+        ping_result=[{"celery@w1": {"ok": "pong"}}],
+    )
+    monkeypatch.setattr(rec.celery_app, "control", reachable)
+    assert rec._live_task_ids() is None
+
+    # One unanswered bucket is enough — a task this sweep would duplicate can
+    # be sitting in any of the three.
+    for bucket in ("active", "reserved", "scheduled"):
+        buckets = {"active": {}, "reserved": {}, "scheduled": {}}
+        buckets[bucket] = None
+        monkeypatch.setattr(
+            rec.celery_app,
+            "control",
+            _control(_Inspector(**buckets), ping_result=[{"celery@w1": {"ok": "pong"}}]),
+        )
+        assert rec._live_task_ids() is None, bucket
+
+
+def test_a_worker_holding_nothing_still_lets_the_sweep_run(monkeypatch):
+    """The positive control for the refusal above.
+
+    A refusal that fires on a healthy idle worker would stop recovery working
+    at all, and nothing else in this suite would notice — the sweep would just
+    quietly never recover anything. This is the real reply shape for an idle
+    worker: the node answered, with an empty list.
+    """
+    inspector = _Inspector(
+        active={"celery@w1": []}, reserved={"celery@w1": []}, scheduled={"celery@w1": []}
+    )
+    monkeypatch.setattr(rec.celery_app, "control", _control(inspector))
+    assert rec._live_task_ids() == set()
+
+
 def test_sweep_does_nothing_when_workers_cannot_be_asked(monkeypatch):
     """The sweep must abort rather than guess."""
     monkeypatch.setattr(rec, "_live_task_ids", lambda: None)

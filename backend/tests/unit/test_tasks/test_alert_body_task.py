@@ -87,3 +87,87 @@ def test_the_analysis_loop_key_is_declared_as_rebuilt():
     previous = {"analysis_loop": {"status": "complete"}, "surprise": 1}
     payload = {"ai_report": {}}
     assert task._dropped_keys(previous, payload) == ["surprise"]
+
+
+def test_the_progress_view_is_published_before_any_work_starts():
+    """**The fix for "only shown after the result".**
+
+    The task must write an `analysis_loop` skeleton onto the run immediately
+    after marking it `processing`, before log retrieval. Until it did, the
+    page's first polls returned a payload with no such key and the panel had
+    nothing to render for the first 17 to 19 seconds of a measured run.
+
+    Asserted on the ordering in the source, because the alternative is running
+    the whole task against a database to observe a write that happens in its
+    first few lines.
+    """
+    import inspect
+
+    from app.tasks import alert_body_task as task
+
+    source = inspect.getsource(task.run_alert_body_investigation_task)
+    processing = source.index('status="processing"')
+    publish = source.index("loop_progress(loop_state)")
+    collect = source.index("_collect_log_context(")
+    assert processing < publish < collect, (
+        "the progress skeleton must be published after the run is marked "
+        "processing and before the first slow step"
+    )
+
+
+def test_a_collected_window_is_read_off_the_block_the_collector_writes():
+    """The count comes from the real producer, not a hand-written shape.
+
+    The first version of this read `events_found`, which `LogContext.as_dict`
+    does not emit — the key is `log_count` — so a run holding 598 retrieved
+    events published "empty" to the panel. A fixture spelled the way the
+    reader expects agrees with that mistake; building the block with the
+    collector's own dataclass is what catches it.
+    """
+    from app.services.alert_log_context_service import LogContext
+    from app.tasks.alert_body_task import (
+        _log_context_detail,
+        _log_context_stage_status,
+        _log_event_count,
+    )
+
+    collected = LogContext(
+        status="collected",
+        logs=[{"_source": {"@timestamp": "now"}} for _ in range(12)],
+        window={"complete": True},
+    ).as_dict()
+
+    assert _log_event_count(collected) == 12
+    assert _log_context_stage_status(collected) == "complete"
+    assert "12 event(s)" in _log_context_detail(collected)
+
+
+def test_log_retrieval_reports_which_outcome_it_was():
+    """Five outcomes, not a count. "Found nothing" and "could not look" are
+    different facts and the panel is where an analyst reads them mid-wait."""
+    from app.services.alert_log_context_service import LogContext
+    from app.tasks.alert_body_task import (
+        _LOG_CONTEXT_STAGE_STATUS,
+        _log_context_detail,
+        _log_context_stage_status,
+    )
+
+    # Every status word the collector documents must map to something, or the
+    # panel calls a working step failed (or worse, a failed step complete).
+    for status in ("collected", "partial", "empty", "unavailable", "skipped"):
+        assert status in _LOG_CONTEXT_STAGE_STATUS, status
+
+    assert "window still open" in _log_context_detail(
+        LogContext(
+            status="partial", logs=[{}, {}, {}], window={"complete": False}
+        ).as_dict()
+    )
+    assert _log_context_detail({"status": "empty"}) == "the window held nothing"
+    assert "nodes" in _log_context_detail(
+        {"status": "unavailable", "reason": "no OpenSearch nodes answered"}
+    )
+    assert _log_context_detail(None)
+
+    # An unrecognised word is not evidence the step worked.
+    assert _log_context_stage_status({"status": "a_word_from_the_future"}) == "failed"
+    assert _log_context_stage_status(None) == "failed"

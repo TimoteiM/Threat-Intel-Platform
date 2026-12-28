@@ -171,6 +171,73 @@ Return ONLY JSON of this shape:
 # ── small helpers ─────────────────────────────────────────────────────────────
 
 
+#: The work that happens before the first round, as stages of the same view.
+#:
+#: Added on 2026-12-28 after the first thing a user saw was nothing. Measured
+#: on two real runs: the loop began 17 and 19 seconds after the run did, and
+#: the page had no `analysis_loop` key at all until then — so the panel popped
+#: into existence a third of the way through the wait, which is the complaint
+#: "it is only shown after the result" describes exactly. These are published
+#: as `pending` the moment the run starts, so the view exists before the work
+#: does and fills in rather than appearing.
+PREFLIGHT_KEYS: tuple[tuple[str, str], ...] = (
+    ("log_context", "Log retrieval"),
+    ("extraction", "Indicator extraction"),
+    ("collectors", "Indicator enrichment"),
+)
+
+
+def new_state() -> dict[str, Any]:
+    """An empty loop state, with every stage declared and none of it done.
+
+    Published before any work starts. A reader must be able to tell "this run
+    has not got there yet" from "this run has nothing to show", and the only
+    way to do that is to declare the stages up front — the same reason
+    `_new_round` declares all five of its own.
+    """
+    return {
+        "status": "running",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "preflight": [_stage(k, label) for k, label in PREFLIGHT_KEYS],
+        "rounds": [],
+        "evidence": [],
+        "verdict": None,
+        "confidence": None,
+        "gaps": [],
+        "model_calls": 0,
+        "tests_run": 0,
+        "tests_unanswerable": 0,
+    }
+
+
+def mark_preflight(
+    state: dict[str, Any] | None,
+    key: str,
+    status: str,
+    *,
+    detail: str | None = None,
+    emit: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    """Move one preflight stage, and publish. Never raises.
+
+    Never raises because this is called from the middle of the pipeline at
+    points where a progress view must not be able to cost an analysis.
+    """
+    try:
+        if not state:
+            return
+        for stage in state.get("preflight") or ():
+            if stage.get("key") == key:
+                stage["status"] = status
+                if detail:
+                    stage["detail"] = detail
+                break
+        if emit is not None:
+            emit(state)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not mark preflight stage %s: %s", key, exc)
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -219,6 +286,10 @@ def run_loop(
     call_model: Callable[[str, str], tuple[Any | None, str]] | None = None,
     run_siem_test: Callable[..., Mapping[str, Any]] | None = None,
     protect: Callable[[str], str] | None = None,
+    #: The state to fill. Passed in when the caller has already published a
+    #: skeleton — the page is showing it by then, so building a second one
+    #: here would blank the preflight stages the analyst just watched finish.
+    state: dict[str, Any] | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     max_rounds: int = DEFAULT_MAX_ROUNDS,
 ) -> dict[str, Any]:
@@ -234,18 +305,7 @@ def run_loop(
     network, and a loop that builds its own is a loop whose tests patch what
     they are testing.
     """
-    state: dict[str, Any] = {
-        "status": "running",
-        "started_at": datetime.now(timezone.utc).isoformat(),
-        "rounds": [],
-        "evidence": [],
-        "verdict": None,
-        "confidence": None,
-        "gaps": [],
-        "model_calls": 0,
-        "tests_run": 0,
-        "tests_unanswerable": 0,
-    }
+    state = state if state is not None else new_state()
 
     def emit() -> None:
         if on_progress is not None:
