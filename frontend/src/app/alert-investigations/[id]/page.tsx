@@ -15,6 +15,7 @@ import { AlertLogView } from "@/components/report/AlertLogView";
 import IndicatorSummaryCard from "@/components/report/IndicatorSummaryCard";
 import MarkdownReport from "@/components/report/MarkdownReport";
 import ModelContextPanel from "@/components/report/ModelContextPanel";
+import AnalysisLoopPanel from "@/components/report/AnalysisLoopPanel";
 import PageHero from "@/components/ui/PageHero";
 import { MenuItem, OverflowMenu } from "@/components/ui/Primitives";
 import { alertInvestigationExportUrl, cancelAlertInvestigation, createAlertExclusion, deleteAlertInvestigation, getAlertInvestigation, getRunCase, getSuppressionCandidate, sandboxAlertIndicators, type AlertExportFormat, getAlertLogContext } from "@/lib/api";
@@ -86,8 +87,21 @@ export default function AlertInvestigationDetailPage() {
         const waitingOnInvestigation = (data.indicator_reports || []).some(
           (report) => report.status === "investigating",
         );
-        if (ACTIVE_STATUSES.includes(String(data.status)) || waitingOnInvestigation) {
-          timer = setTimeout(poll, waitingOnInvestigation ? 8000 : 4000);
+        // The loop publishes a stage at a time, so while it is running the
+        // page must keep reading even though one poll already returned a
+        // payload — otherwise the first snapshot freezes on screen and the
+        // work looks stalled. Faster than the run poll because a stage lands
+        // every few seconds and this is the only thing moving.
+        const loopRunning = String(data.analysis_loop?.status) === "running";
+        if (
+          ACTIVE_STATUSES.includes(String(data.status)) ||
+          waitingOnInvestigation ||
+          loopRunning
+        ) {
+          timer = setTimeout(
+            poll,
+            loopRunning ? 2000 : waitingOnInvestigation ? 8000 : 4000,
+          );
         }
       } catch (e: any) {
         if (cancelled) return;
@@ -431,6 +445,13 @@ export default function AlertInvestigationDetailPage() {
           <div style={{ fontSize: 12, color: "#f5a48f", fontFamily: "var(--font-mono)" }}>{run.error}</div>
         </ConsoleModule>
       )}
+
+      {/* The loop, above everything it produced. Mounted outside the
+          `ai_report` block on purpose: while the run is active there is no
+          report yet, and this is the whole of what the analyst has to look at
+          during the wait. It stays afterwards as the record of how the
+          verdict was reached. */}
+      <AnalysisLoopPanel loop={run.analysis_loop} />
 
       {/* Asked once the run has an answer to judge — measuring the decision
           engine is impossible without the analyst's call on it. */}

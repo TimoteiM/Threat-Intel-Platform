@@ -2171,6 +2171,13 @@ export interface AlertInvestigationRun {
   extraction?: AlertExtractionResult;
   summary?: AlertInvestigationSummary;
   ai_report?: AlertAIReport | null;
+  /**
+   * The analysis loop's state, republished onto the run after every stage
+   * while it runs — which is why the page can show the work during the wait
+   * without a second transport. Present and `failed` when the loop broke;
+   * absent only when it never ran.
+   */
+  analysis_loop?: AlertAnalysisLoop | null;
   /** Endpoint events found in the alert body, scored on behaviour. */
   event_reports?: AlertEndpointEventReport[];
   /** Factual roll-up of what each source found — see IndicatorSummaryCard. */
@@ -2520,4 +2527,83 @@ export interface CaseDetail {
     error?: string | null;
   };
   profile: EntityProfile | null;
+}
+
+/** One stage of one round of the analysis loop. */
+export interface AlertAnalysisLoopStage {
+  key: "hypotheses" | "enrichment" | "testing" | "playbook" | "verdict";
+  label: string;
+  /**
+   * `pending` is a stage that has not started — the loop declares all five up
+   * front so the page can show what is still to come, which is most of what
+   * makes a wait legible.
+   */
+  status: "pending" | "running" | "complete" | "empty" | "skipped" | "failed";
+  duration_ms?: number | null;
+  /** Why an `empty`, `skipped` or `failed` stage is in that state. */
+  reason?: string;
+  hypotheses?: AlertAnalysisHypothesis[];
+  /** Set when a round could only imagine one kind of explanation. */
+  single_stance?: "benign" | "malicious" | null;
+  values_checked?: number;
+  evidence_refs?: string[];
+  tests?: AlertAnalysisTest[];
+  questions?: { question: string; touched: boolean }[];
+  touched?: number;
+  scores?: { hypothesis: string; score: string; because: string }[];
+  verdict?: string;
+  confidence?: string;
+  reasoning?: string;
+  gaps?: string[];
+  another_round?: boolean;
+  next_test?: string | null;
+  round_refused?: string;
+  raw_excerpt?: string;
+}
+
+export interface AlertAnalysisHypothesis {
+  id: string;
+  stance: "benign" | "malicious";
+  statement: string;
+  tests?: AlertAnalysisTest[];
+}
+
+export interface AlertAnalysisTest {
+  id: string;
+  hypothesis: string;
+  role: string;
+  question: string;
+  /**
+   * `unanswerable` is not a failure and must never render as one: it is the
+   * loop refusing to turn "nobody looked" into "nothing was there". `searched`
+   * carries the scope of that absence.
+   */
+  status: "pending" | "answered" | "unanswerable";
+  answer?: string;
+  reason?: string;
+  searched?: string | null;
+  matched?: number | null;
+  complete?: boolean | null;
+  evidence_refs?: string[];
+}
+
+export interface AlertAnalysisLoopRound {
+  ordinal: number;
+  status: "running" | "complete";
+  stages: AlertAnalysisLoopStage[];
+}
+
+export interface AlertAnalysisLoop {
+  status: "running" | "complete" | "failed";
+  started_at?: string;
+  finished_at?: string;
+  error?: string;
+  rounds: AlertAnalysisLoopRound[];
+  evidence?: { ref: string; kind: string; subject: string; summary: string }[];
+  verdict?: string | null;
+  confidence?: string | null;
+  gaps?: string[];
+  model_calls?: number;
+  tests_run?: number;
+  tests_unanswerable?: number;
 }

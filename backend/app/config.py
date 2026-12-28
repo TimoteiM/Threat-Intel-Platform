@@ -540,6 +540,27 @@ class Settings(BaseSettings):
     # tenant and nothing else; everything else must send tenant_id. Set to ""
     # to end the transition and make tenant_id mandatory for every sender.
     alert_ingest_legacy_tenant: str = "c00"
+    # Whether an alert's analysis runs as a loop — competing hypotheses, tests
+    # asked of the estate, then a scored verdict — before the report is
+    # written, with each stage recorded as it finishes so the page can show
+    # the work while the analyst waits.
+    #
+    # On by default. It costs two model calls per round on top of the report,
+    # capped at `ALERT_ANALYSIS_LOOP_MAX_ROUNDS`, so a one-round alert is three
+    # calls where it used to be one. That is the price of a verdict that names
+    # the explanation it rejected: the analyst waited a median 29 seconds (p90
+    # 77) for a conclusion with no visible working, and six recorded defects on
+    # this platform have the shape of two worlds producing one observation and
+    # the verdict picking one.
+    #
+    # Turn it off to go back to the single call. The report is unchanged by
+    # the flag; it simply has less to read.
+    alert_analysis_loop_enabled: bool = True
+    #: Rounds the loop may run. A round is two model calls, and a second round
+    #: happens only when the verdict names a specific test that would change
+    #: the answer — "more confidence" is refused in `_stage_verdict`.
+    alert_analysis_loop_max_rounds: int = 2
+
     # How many tokens of SIEM log context the analyst prompt may carry.
     #
     # Was 6,000, chosen against a 297-event window where the selection saturated

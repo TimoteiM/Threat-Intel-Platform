@@ -35,9 +35,30 @@ _COUNT_CALL = re.compile(r"\.count\s*\(")
 _USES_PREVALENCE = re.compile(
     r"prevalence_service\s+import|import\s+prevalence_service|\bhost_prevalence\s*\("
 )
+#: Reaching the gathering stage means reaching the part of it that *queries*.
+#:
+#: This matched any `context_gathering` import until 2026-12-28, when the
+#: analysis loop began reading `playbook.PLAYBOOK` and `playbook.TEMPLATES` to
+#: put the playbook's questions in words on the run's page. Those are static
+#: tables; reading them sends nothing anywhere. The guard fired anyway, on an
+#: import, which is the failure its sibling above already documents — "a guard
+#: that cannot tell a reference from a call fires on documentation, and a
+#: guard that fires on documentation gets relaxed rather than read."
+#:
+#: So this names the modules that hold the network: `loop` (whose `gather()`
+#: is the entry point), `live_registry` (which resolves a tenant to a source)
+#: and the two sources themselves. `playbook`, `event_fields` and `projection`
+#: are data and shaping, and importing them is not a query. A caller that
+#: imports `playbook` and then calls `gather` still trips this, because
+#: `gather` cannot be reached without importing one of the named modules.
+#:
+#: Matching a bare `gather(` as well was tried and removed in the same sitting:
+#: it matched `asyncio.gather(` in two email modules, which is the same
+#: reference-versus-call mistake one line up. The import is the call's only
+#: door, so watching the door is enough.
 _USES_GATHERING = re.compile(
-    r"context_gathering\s+import|import\s+context_gathering|"
-    r"from\s+app\.services\.context_gathering"
+    r"context_gathering\s+import\s+[^\n]*\b(?:loop|live_registry|siem_source|falcon_source)\b|"
+    r"from\s+app\.services\.context_gathering\.(?:loop|live_registry|siem_source|falcon_source)\b"
 )
 
 API_DIR = pathlib.Path(__file__).resolve().parents[3] / "app" / "api"
@@ -139,10 +160,37 @@ def test_the_worker_is_still_the_only_route_to_the_log_search():
     }
 
     callers = sorted(p for p, text in sources.items() if _SEARCH_ALL_CALL.search(text))
-    assert callers == ["services/alert_log_context_service.py"], (
-        f"search_all now has callers beyond the log-context service: "
+    # `alert_analysis_loop` joined on 2026-12-28, and it was weighed against
+    # this guard's actual argument rather than appended to its list:
+    #
+    # * **It runs in the worker.** `run_loop` is called from
+    #   `alert_body_investigation_service`, which only the Celery task reaches,
+    #   so the superset claim this guard protects — no api-side code queries
+    #   the cluster — is intact. An api-side caller would still be the thing
+    #   that expires it.
+    # * **It produces no enrichment evidence.** The 6h expectation and the
+    #   `collector_output` warrant are sized against rows in
+    #   `alert_log_context`, and the loop writes none: it reads the cluster to
+    #   answer a hypothesis's test and records the answer on the *run*. So it
+    #   cannot make that interval a measurement of something else, which is
+    #   the specific harm this test guards against.
+    # * **Its failures are visible, just not here.** A loop query that fails
+    #   becomes an `unanswerable` test on the run, carrying the reason and the
+    #   store that was searched. That is a per-run record rather than an
+    #   integration state, and it is worth knowing that a cluster answering
+    #   log collection while refusing the loop's tests would show green on the
+    #   integrations page and honest `unanswerable` rows on every alert.
+    #
+    # A third caller still has to be argued, which is why this stays a list.
+    assert callers == [
+        "services/alert_analysis_loop.py",
+        "services/alert_log_context_service.py",
+    ], (
+        f"search_all now has callers beyond the two argued for: "
         f"{callers}. Check whether any of them runs in the api process; if "
-        f"so the superset argument in {BACKLOG_ITEM} has expired."
+        f"so the superset argument in {BACKLOG_ITEM} has expired. Check also "
+        f"whether it writes alert_log_context rows; if so the 6h enrichment "
+        f"expectation is now sized against more than one producer."
     )
 
     # `count()` (backlog 55 step 1) is the SECOND route to the same index, and

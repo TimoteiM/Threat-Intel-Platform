@@ -168,6 +168,22 @@ def run_alert_body_investigation(
     #: API key and one a signed-in analyst submitted are the same pipeline but
     #: not the same decision, and only the caller knows which.
     ai_purpose: str | None = None,
+    #: The host this alert is about, from the run's own column where ingest
+    #: wrote it. Passed in rather than read from `log_context`, which carries
+    #: `entity_host` only when log collection resolved one: on the AMSI run the
+    #: column held `EXP-4CHWTG3` and the log context held `None`, so the loop
+    #: refused every log test for want of a host it already had.
+    entity_host: str | None = None,
+    #: When the alert fired, from the run's own column. Same reasoning as
+    #: `entity_host`: the log context carries a time only when collection
+    #: resolved one, and a loop that falls back to "now" searches a window the
+    #: alert has nothing to do with.
+    event_time: "datetime | None" = None,
+    #: Called with the analysis loop's whole state after each of its stages,
+    #: so the caller can persist it and the page polling this run can show the
+    #: work as it happens. Supplied by the caller because this service holds no
+    #: database session — see `alert_analysis_loop.run_loop`.
+    loop_progress: Callable[[dict[str, Any]], None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     reuse_prior_investigations: bool | None = None,
     prior_investigation_lookup: Callable[[list[tuple[str, str]]], dict[str, Any]] | None = None,
@@ -393,6 +409,41 @@ def run_alert_body_investigation(
         )
         detection_history_digest = alert_detection_history.digest(detection_history)
 
+    # The loop runs BEFORE the report and its findings go into the report's
+    # prompt, which is the whole point of the ordering: the report should be
+    # written over hypotheses that were tested against the estate, not
+    # alongside them. It is enrichment — `run_loop` traps its own failures and
+    # a failed loop leaves `analysis_loop["status"] == "failed"` rather than
+    # costing the analysis.
+    analysis_loop: dict[str, Any] = {}
+    analysis_loop_digest = ""
+    if run_ai and getattr(get_settings(), "alert_analysis_loop_enabled", True):
+        from app.services import alert_analysis_loop as loop_service
+
+        analysis_loop = loop_service.run_loop(
+            # The alert as written. The loop's own model calls are protected by
+            # `_default_call_model`'s caller — see the note there — and the
+            # tests it proposes are refused if they come back carrying a token.
+            alert_body=alert_body,
+            alert_digest=detection_history_digest,
+            tenant_id=tenant_id,
+            # The column first, the log context second. Both can be absent
+            # and the loop records that honestly rather than searching the
+            # estate unscoped.
+            entity_host=entity_host or (log_context or {}).get("entity_host"),
+            alert_time=event_time or _loop_alert_time(log_context),
+            enrichment_summary=_loop_enrichment_summary(reports),
+            playbook_questions=_loop_playbook_questions(alert_fields),
+            # The run's own boundary, the same one the report and the log
+            # digest use. A fresh one would mint tokens nothing can resolve.
+            protect=lambda text: _tb.protect_outbound(text, boundary=log_boundary),
+            on_progress=loop_progress,
+            max_rounds=int(
+                getattr(get_settings(), "alert_analysis_loop_max_rounds", 2)
+            ),
+        )
+        analysis_loop_digest = loop_service.digest(analysis_loop)
+
     if run_ai:
         try:
             ai_report = run_alert_body_ai_analysis(
@@ -413,6 +464,7 @@ def run_alert_body_investigation(
                 ),
                 log_context_digest=log_digest,
                 detection_history_digest=detection_history_digest,
+                analysis_loop_digest=analysis_loop_digest,
             )
             if isinstance(ai_report, dict):
                 # What was sent, recorded next to what came back.
@@ -505,6 +557,12 @@ def run_alert_body_investigation(
             "wait_seconds": int(settings.alert_investigation_wait_seconds),
         },
         "ai_report": ai_report,
+        # The loop's whole state, including the stages that did not run and
+        # the tests that could not be answered. Stored even when it failed:
+        # "the loop could not run" is a fact about this verdict, and a key
+        # that disappears on failure is how a run comes to look as though it
+        # was never attempted.
+        "analysis_loop": analysis_loop,
         "indicator_summary": indicator_summary,
         # What the detection claimed under ATT&CK, checked against what the
         # behaviour signals actually showed. None when the alert claimed nothing
@@ -1384,3 +1442,88 @@ def _token_counts(boundary: Any) -> dict[str, int]:
         kind = token.strip("[]").split("_", 1)[0]
         counts[kind] = counts.get(kind, 0) + 1
     return counts
+
+
+# ── inputs for the analysis loop ─────────────────────────────────────────────
+#
+# Small and deterministic on purpose. The loop takes plain data rather than
+# this module's internals so it stays testable without the pipeline, and these
+# three are the whole adapter between them.
+
+
+def _loop_alert_time(log_context: dict | None) -> "datetime | None":
+    """When the alert fired, for the loop's test window.
+
+    Read from the log context because that is where the pipeline has already
+    parsed it; `None` is a legitimate answer and the loop falls back to now,
+    recording nothing it cannot support.
+    """
+    raw = (log_context or {}).get("alert_time")
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _loop_enrichment_summary(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the collectors already established, as the loop's evidence rows.
+
+    Only indicators that actually carry a classification. An indicator nobody
+    could look up is not evidence of anything and must not become an `E` ref
+    the verdict can cite.
+    """
+    out: list[dict[str, Any]] = []
+    for report in reports or []:
+        if not isinstance(report, dict):
+            continue
+        indicator = report.get("indicator") or {}
+        verdict = report.get("verdict") or {}
+        classification = str(verdict.get("classification") or "").strip()
+        value = str(indicator.get("value") or "").strip()
+        if not value or not classification:
+            continue
+        out.append({
+            "kind": "indicator",
+            "subject": f"{indicator.get('type') or 'indicator'} {value}",
+            "summary": f"{classification}"
+            + (f" — {verdict.get('summary')}" if verdict.get("summary") else ""),
+        })
+    return out[:20]
+
+
+def _loop_playbook_questions(alert_fields: dict[str, Any] | None) -> list[str]:
+    """The questions this alert's playbook row asks, in words.
+
+    Read from `context_gathering.playbook` rather than written here, so a
+    template added to a row reaches the loop with no second list to maintain —
+    the silent-registry shape this codebase has eleven instances of. A
+    template's `purpose` is already the question in words, which is why it
+    exists.
+
+    Three different empties, all legitimate and none an error: an alert with
+    no `event_id` (47% of runs), a class with no playbook row, and a row whose
+    templates are all filtered out. The loop's stage records `empty` and the
+    page shows the stage rather than hiding it.
+    """
+    try:
+        from app.services.context_gathering import playbook as pb
+
+        event_class = pb.event_class_of(alert_fields or {})
+        if not event_class:
+            return []
+        row = pb.PLAYBOOK.get(event_class)
+        if not row:
+            return []
+        names = row if isinstance(row, (list, tuple)) else getattr(row, "templates", ())
+        return [
+            pb.TEMPLATES[name].purpose
+            for name in names
+            if isinstance(name, str) and name in pb.TEMPLATES
+        ]
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("No playbook questions available for the loop: %s", exc)
+        return []

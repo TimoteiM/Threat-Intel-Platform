@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -72,7 +75,8 @@ CARRIED_THROUGH_REANALYSIS: tuple[str, ...] = (
 #: worse than losing it: an analysis whose AI call failed would keep showing
 #: the previous run's verdict as though it were this one's.
 REBUILT_BY_ANALYSIS: frozenset[str] = frozenset({
-    "ai_report", "attack_assessment", "completed_at", "context", "duration_ms",
+    "ai_report", "analysis_loop", "attack_assessment", "completed_at",
+    "context", "duration_ms",
     "event_reports", "exclusions", "extraction", "external_ref",
     "indicator_reports", "indicator_summary", "log_context",
     "prior_investigations", "reports", "run_id", "schema_version", "source",
@@ -111,6 +115,51 @@ def _is_cancelled(run_uuid: uuid.UUID) -> bool:
     with Session(sync_engine) as db:
         run = db.get(AlertBodyInvestigationRun, run_uuid)
         return bool(run and str(run.status or "").lower() == "cancelled")
+
+
+def _loop_progress_writer(run_uuid: uuid.UUID) -> "Callable[[dict[str, Any]], None]":
+    """A callback that publishes the analysis loop's state onto the run.
+
+    The page polls this run every four seconds while it is active, so the loop
+    becomes watchable by writing where that poll already reads — no socket, no
+    second transport, and nothing to keep in step with the finished payload.
+
+    Three properties, each of which cost something to learn elsewhere:
+
+    * **Throttled.** The loop emits after every stage *and* every test, which
+      is tens of writes on a run whose own analysis is one row. At most one
+      write a second, and the final state of a round always lands because the
+      status change forces it through.
+    * **Merged, not assigned.** `result_json` is replaced wholesale by the
+      analysis when it finishes; writing the loop into a copy and reassigning
+      is what makes SQLAlchemy notice the change at all, and reading the row
+      fresh each time is what stops this clobbering a concurrent write.
+    * **Silent on failure.** A progress write that raises must not fail an
+      analysis. The loop already guards its callback; this guards it again,
+      because the thing being protected is a verdict.
+    """
+    last = {"at": 0.0}
+
+    def publish(state: dict[str, Any]) -> None:
+        now = time.monotonic()
+        terminal = str(state.get("status") or "") in ("complete", "failed")
+        if not terminal and now - last["at"] < 1.0:
+            return
+        last["at"] = now
+        try:
+            with Session(sync_engine) as db:
+                run = db.get(AlertBodyInvestigationRun, run_uuid)
+                if run is None or str(run.status or "").lower() == "cancelled":
+                    return
+                payload = dict(run.result_json or {})
+                payload["analysis_loop"] = json.loads(json.dumps(state, default=str))
+                run.result_json = payload
+                db.add(run)
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 — progress is never worth a run
+            logger.debug("Could not publish analysis loop progress: %s", exc)
+
+    return publish
 
 
 def _update_run(run_uuid: uuid.UUID, **fields: Any) -> bool:
@@ -198,6 +247,13 @@ def run_alert_body_investigation_task(
             # lookup would return rows for a key the run is not filed under.
             detection_rule_id=run.detection_rule_id,
             detection_name=run.detection_name,
+            # Written at ingest, and the only reliable source: the log
+            # context resolves a host only when collection succeeded.
+            entity_host=run.entity_host,
+            event_time=run.event_time,
+            # Publishes each stage onto the run as it finishes, so the
+            # page polling this run shows the work instead of a spinner.
+            loop_progress=_loop_progress_writer(parsed_id),
         )
         summary = payload.get("summary") or {}
         # The sender's own reference travels with the run, so their callback and

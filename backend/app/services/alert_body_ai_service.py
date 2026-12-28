@@ -88,6 +88,7 @@ def run_alert_body_ai_analysis(
     #: What this platform already concluded about the same detection for the
     #: same customer, as a base rate. Built by `alert_detection_history`.
     detection_history_digest: str | None = None,
+    analysis_loop_digest: str | None = None,
 ) -> dict[str, Any]:
     """
     Analyse the alert body with the AI assistant. Never raises — a failed
@@ -115,6 +116,7 @@ def run_alert_body_ai_analysis(
                 findings_digest=findings_digest,
                 log_context_digest=log_context_digest,
                 detection_history_digest=detection_history_digest,
+                analysis_loop_digest=analysis_loop_digest,
                 boundary=boundary,
             )
         )
@@ -171,6 +173,7 @@ async def _analyse(
     findings_digest: str | None = None,
     log_context_digest: str | None = None,
     detection_history_digest: str | None = None,
+    analysis_loop_digest: str | None = None,
     boundary: Any = None,
 ) -> dict[str, Any]:
     # **The sender's provenance declaration goes in front of the evidence.**
@@ -200,6 +203,12 @@ async def _analyse(
     # first and the base rate second. It carries counts and verdict names
     # only, no identifiers — but it joins before the boundary like everything
     # else, because a path with one exception is a path nobody can check.
+    # The loop's working: the hypotheses that were weighed, what each test
+    # established, and which tests could not be run. BEFORE the base rate and
+    # after the evidence, for the same reason the base rate is last — this is
+    # about *this* alert and the base rate is about every other one.
+    if (analysis_loop_digest or "").strip():
+        entry_text = f"{entry_text}\n\n{analysis_loop_digest.strip()}"
     if (detection_history_digest or "").strip():
         entry_text = f"{entry_text}\n\n{detection_history_digest.strip()}"
 

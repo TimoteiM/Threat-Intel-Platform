@@ -71,3 +71,19 @@ def test_outputs_are_declared_rebuilt_rather_than_carried():
         assert output not in CARRIED_THROUGH_REANALYSIS, (
             f"{output} is an output; carrying it would present a stale verdict as current"
         )
+
+
+def test_the_analysis_loop_key_is_declared_as_rebuilt():
+    """The tenth silent registry, which eats a new payload key with no error.
+
+    `_dropped_keys` warns about any key an analysis deletes that nobody
+    declared. `analysis_loop` is rebuilt by every analysis, so without this
+    entry a re-analysis would log it as an unexplained deletion on every run —
+    the warning that is supposed to mean something would mean nothing.
+    """
+    from app.tasks import alert_body_task as task
+
+    assert "analysis_loop" in task.REBUILT_BY_ANALYSIS
+    previous = {"analysis_loop": {"status": "complete"}, "surprise": 1}
+    payload = {"ai_report": {}}
+    assert task._dropped_keys(previous, payload) == ["surprise"]
