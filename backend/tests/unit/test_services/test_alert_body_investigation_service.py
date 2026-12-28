@@ -861,3 +861,36 @@ def test_retrieved_log_events_are_actually_sent_to_the_model():
     from app.config import get_settings
 
     assert get_settings().alert_log_ai_autosend is True
+
+
+def test_the_log_budget_clears_a_real_ranked_digest():
+    """**The cap that was measured in the wrong regime.**
+
+    6,000 was justified against a 297-event window whose selection saturated
+    at ~3,400 tokens. That measurement was taken while autosend was off, so
+    the digest it sized was one that never left the process — 4 runs in 2,217
+    ever sent an event. A budget measured over runs that sent nothing is not
+    a measurement of the budget.
+
+    With autosend on it bound on the first real run: the 2026-12-18 AMSI
+    re-analysis retrieved 406 events, deduplicated them to 49 groups, chose 71
+    representatives, and produced a digest wanting **6,413** tokens against
+    the 6,000 cap — so 35 events were sent and 335 dropped. Truncation there
+    is expensive precisely because the ranking has already removed the
+    duplicates: what the cap cuts is distinct behaviour.
+
+    Pinned to the real settings object for the reason in
+    `test_retrieved_log_events_are_actually_sent_to_the_model` — tests that
+    inject the number through a `Settings` subclass defend the arithmetic and
+    not the decision.
+    """
+    from app.config import get_settings
+
+    settings = get_settings()
+    assert settings.alert_log_ai_budget_tokens == 12000
+    assert settings.alert_log_ai_budget_tokens > 6413, (
+        "the digest that was truncated on the AMSI re-run must now fit whole"
+    )
+    assert settings.alert_log_ai_budget_tokens < settings.alert_ai_max_prompt_tokens, (
+        "and the log budget stays a fraction of the whole prompt"
+    )

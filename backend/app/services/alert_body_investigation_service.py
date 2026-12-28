@@ -1314,11 +1314,15 @@ def _build_log_digest(
             extra_fields=extra_fields,
             analyst_filters=log_filters,
             window_complete=bool((log_context.get("window") or {}).get("complete", True)),
-            # Off by default. The ranking still runs — its picks are what the
-            # log view marks "relevant" — but sending them costs about 16% more
-            # input tokens on *every* alert, including the overwhelming
-            # majority that are noise. An analyst choosing costs nothing and
-            # aims better than a ranking does.
+            # **On** by default since 2026-12-18. The old comment here said
+            # "off by default… an analyst choosing costs nothing and aims
+            # better than a ranking does", and the second half was true only
+            # because the first half made it moot: across 2,217 runs holding a
+            # log selection, 4 sent an event and 1,974 stayed `advisory_only`.
+            # The ranking ran, the log view marked events "relevant", and the
+            # verdict was written with no log line in the prompt. The ~16%
+            # input-token cost is real and is the price of the model seeing the
+            # evidence the platform already retrieved.
             only_pinned=not autosend,
         )
         summary = selection.summary()

@@ -540,10 +540,26 @@ class Settings(BaseSettings):
     # tenant and nothing else; everything else must send tenant_id. Set to ""
     # to end the transition and make tenant_id mandatory for every sender.
     alert_ingest_legacy_tenant: str = "c00"
-    # How many tokens of SIEM log context the analyst prompt may carry. 6,000 is
-    # the starting point; measured against a real 297-event window the selection
-    # saturates at about 3,400, so this has headroom for a busier host.
-    alert_log_ai_budget_tokens: int = 6000
+    # How many tokens of SIEM log context the analyst prompt may carry.
+    #
+    # Was 6,000, chosen against a 297-event window where the selection saturated
+    # at about 3,400 — so it looked like headroom. It was not, because that
+    # measurement was taken while `alert_log_ai_autosend` was off: across 2,217
+    # runs holding a log selection, exactly 4 ever sent an event to the model,
+    # and 1,974 were `advisory_only`. A budget measured over runs that sent
+    # nothing describes nothing. With autosend on it binds immediately: on the
+    # 2026-12-18 AMSI re-run the ranking deduplicated 406 retrieved events into
+    # 49 groups and chose 71 representatives — a digest wanting 6,413 tokens
+    # against the 6,000 cap, so 35 events went and 335 were dropped. The cap cut
+    # into the representatives, which is the one place truncation is not cheap:
+    # the ranking has already discarded the duplicates, so every event it then
+    # drops is a distinct behaviour the model never sees.
+    #
+    # 12,000 covers that digest about twice over. The ceiling it has to live
+    # under is `alert_ai_max_prompt_tokens` (180,000), so even the doubled
+    # budget is a small fraction of the prompt — the binding constraint on log
+    # context is this number, not the model's window.
+    alert_log_ai_budget_tokens: int = 12000
 
     #: The analysis refuses to send a prompt estimated above this. Not a guess:
     #: the provider's own limit is 200,000 tokens, and on 2026-08-31 an
