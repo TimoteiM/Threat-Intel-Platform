@@ -285,7 +285,14 @@ ALERT_ANALYSIS_DETAILED_SYSTEM_PROMPT = (
 #: alert and wanting the working shown, the automatic path is volume, and a
 #: single `.env` flag would have forced one answer on both. A purpose this
 #: does not name gets the ticket body.
-DETAILED_PURPOSES = frozenset({"alert_analysis_manual"})
+#:
+#: `assistant_alert_analysis` is named here in the same commit that split it
+#: out of `alert_analysis_manual`, and it had to be: this frozenset is a
+#: hand-kept list keyed by purpose, so a new purpose nobody adds here gets the
+#: concise ticket body with no error raised anywhere. Splitting the job would
+#: otherwise have shortened the report on the platform's most-used AI surface
+#: as a side effect of giving it a dropdown.
+DETAILED_PURPOSES = frozenset({"alert_analysis_manual", "assistant_alert_analysis"})
 
 
 def depth_for_purpose(purpose: str | None) -> str:

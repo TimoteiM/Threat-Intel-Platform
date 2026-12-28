@@ -142,11 +142,25 @@ PURPOSES: tuple[Purpose, ...] = (
         key="alert_analysis_manual",
         label="Manual alert body investigation",
         description=(
-            "An alert body a signed-in analyst pasted or submitted in the UI. "
-            "Same pipeline as the automatic job, but somebody chose to run it, "
-            "so it is usually worth a better model."
+            "An alert body submitted on the Alert body investigation page, "
+            "which runs the full pipeline: SIEM log retrieval, this "
+            "detection's history on the estate, indicator enrichment and the "
+            "sectioned report. Somebody chose to run it, so it is usually "
+            "worth a better model."
         ),
         call_site="app.services.alert_body_ai_service",
+    ),
+    Purpose(
+        key="assistant_alert_analysis",
+        label="AI assistant — pasted logs and alerts",
+        description=(
+            "The AI assistant's alert analysis: raw logs or an alert an "
+            "analyst pasted into the assistant, with no pipeline around it — "
+            "no SIEM retrieval, no detection history, no indicator "
+            "enrichment. The model sees only what was pasted, so this job "
+            "leans on the model's own reading more than any other here."
+        ),
+        call_site="app.services.assistant_service",
     ),
     Purpose(
         key="incident_correlation",

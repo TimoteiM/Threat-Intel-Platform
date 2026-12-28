@@ -355,3 +355,51 @@ def test_paths_must_be_copied_character_for_character() -> None:
 def test_the_verbatim_rule_stays_out_of_the_concise_prompt() -> None:
     """The ticket body quotes no paths, so it pays nothing for this."""
     assert "character for character" not in prompt_service.ALERT_ANALYSIS_SYSTEM_PROMPT
+
+
+def test_splitting_a_job_out_does_not_quietly_shorten_its_report():
+    """**The silent half of giving the assistant its own model.**
+
+    `DETAILED_PURPOSES` is a hand-kept frozenset keyed by purpose, and
+    `depth_for_purpose` returns `concise` for anything it does not name — with
+    no error, nowhere. So splitting `assistant_alert_analysis` out of
+    `alert_analysis_manual` to give it a dropdown would, on its own, have
+    switched the platform's most-used AI surface from the sectioned report to
+    the ticket body as a side effect.
+
+    Both keys are asserted together: the point is not that one is detailed,
+    it is that the split preserved what the analyst was already getting.
+    """
+    assert prompt_service.depth_for_purpose("assistant_alert_analysis") == "detailed"
+    assert prompt_service.depth_for_purpose("alert_analysis_manual") == "detailed"
+
+
+def test_every_purpose_the_registry_offers_has_a_decided_depth():
+    """The general form, so the next job added cannot inherit `concise` by
+    omission without someone saying that is what they meant.
+
+    `alert_analysis_auto` is the one deliberate `concise`: it is the
+    high-volume ingested path and the ticket body is the point. Anything else
+    arriving here unnamed is a new purpose nobody classified.
+    """
+    from app.services import ai_model_registry as registry
+
+    deliberately_concise = {
+        "alert_analysis_auto",
+        "incident_correlation",
+        "case_story",
+        "attack_mapping",
+        "email_interpretation",
+        "screenshot_form_detection",
+        "indicator_investigation",
+    }
+    unclassified = [
+        p.key
+        for p in registry.PURPOSES
+        if p.key not in prompt_service.DETAILED_PURPOSES
+        and p.key not in deliberately_concise
+    ]
+    assert unclassified == [], (
+        "new purposes with no decided report depth, defaulting to concise: "
+        f"{unclassified}"
+    )

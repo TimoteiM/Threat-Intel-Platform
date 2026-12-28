@@ -378,10 +378,19 @@ class AssistantService:
             # The mode is the fallback, not the answer: correlation is
             # knowable here, but "ingested" versus "an analyst asked for this"
             # is not, so the caller states it.
+            #
+            # And the fallback is the *assistant's own* job, not the alert body
+            # page's. Until 2026-12-28 it was `alert_analysis_manual`,
+            # which meant an analyst pasting logs here was silently billed and
+            # modelled as a page they were not on: the two differ in what the
+            # model is given, not merely in who pressed the button. The alert
+            # body path states its purpose explicitly and is unaffected —
+            # measured at 29,546 sessions whose first entry is `alert-body`,
+            # against 4,453 pasted ones that reached here by fallback.
             effective_purpose = purpose or (
                 "incident_correlation"
                 if assistant_session.mode == "incident_correlation"
-                else "alert_analysis_manual"
+                else "assistant_alert_analysis"
             )
 
             if assistant_session.mode == "incident_correlation":

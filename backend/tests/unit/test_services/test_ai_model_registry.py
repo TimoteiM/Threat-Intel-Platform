@@ -254,3 +254,50 @@ def test_a_failed_read_falls_back_instead_of_failing_the_call(monkeypatch):
 
     monkeypatch.setattr(mod, "_rows_to_mapping", _explode)
     assert mod.assignments_sync() == {}
+
+
+def test_the_assistant_s_pasted_analysis_has_a_job_of_its_own():
+    """**What the analyst could not find in Settings.**
+
+    The AI assistant's alert analysis — raw logs pasted into the assistant —
+    ran under `alert_analysis_manual` by fallback, so it had no row in
+    Settings and no model of its own. It is not a small corner: 4,453 sessions
+    reached it that way (`entry-1` as the first entry label), 302 of them in
+    the fourteen days to 2026-12-28, against 158 from the alert body pipeline
+    in the same period. The pipeline's own sessions — 29,546 of them, first
+    entry `alert-body` — pass their purpose explicitly and are unaffected.
+
+    The two are different jobs because the model is given different things:
+    the pipeline hands it retrieved SIEM logs, the detection's history and
+    indicator enrichment, and the assistant hands it exactly what was pasted.
+    """
+    keys = [p.key for p in registry.PURPOSES]
+    assert "assistant_alert_analysis" in keys
+
+    purpose = registry.PURPOSES_BY_KEY["assistant_alert_analysis"]
+    assert purpose.call_site == "app.services.assistant_service"
+    # Not restricted to one vendor: unlike the screenshot job, this path has
+    # both an OpenAI and an Anthropic implementation.
+    assert purpose.supported_vendors is None
+
+
+def test_the_assistant_falls_back_to_its_own_job_and_not_the_page_s():
+    """The fallback is the whole mechanism — nothing passes this purpose in.
+
+    Asserted against the source of the branch that chooses it, because the
+    choice is made inside an async session method that would otherwise need
+    the whole database to reach. The sibling test
+    `test_every_purpose_is_actually_consulted_by_its_call_site` proves the key
+    is read there at all; this one proves it is read *instead of* the page's.
+    """
+    import inspect
+
+    from app.services import assistant_service
+
+    source = inspect.getsource(assistant_service)
+    branch = source[source.index("effective_purpose = purpose or"):]
+    branch = branch[: branch.index(")")]
+    assert "assistant_alert_analysis" in branch
+    assert "alert_analysis_manual" not in branch, (
+        "the assistant must no longer answer under the alert body page's job"
+    )
