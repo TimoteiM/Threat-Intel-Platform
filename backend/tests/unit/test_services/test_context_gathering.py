@@ -1109,3 +1109,59 @@ def test_an_exact_field_still_compares_literally_after_normalisation():
     assert {e["key"] for e in ef.having([a, b], "pipe_name",
                                         "SfxCA_259434296", exact=True)} == {"i:1"}
     assert ef.having([a, b], "pipe_name", "SfxCA_2594", exact=True) == []
+
+
+def test_the_pipeline_passes_the_retrieval_cap_through_to_the_model():
+    """**The seam, because the builder supporting a flag proves nothing.**
+
+    `alert_log_prompt.build` grew a `retrieval_truncated` argument and the
+    digest says the right thing when it is set. What decides whether a model
+    ever sees that sentence is whether `_build_log_digest` reads `truncated`
+    off the log context and passes it on — and a caller that silently keeps
+    the default is exactly the shape this codebase has been bitten by: the
+    flag was already stored on 8,815 runs' rows and reached no prompt.
+
+    Both directions, in one test. A pipeline that always passes True would
+    label every complete window partial and no builder test would notice.
+    """
+    from datetime import datetime, timezone
+
+    from app.services.alert_body_investigation_service import _build_log_digest
+
+    alert_time = datetime(2026, 10, 20, 9, 0, tzinfo=timezone.utc)
+
+    def context(*, truncated: bool) -> dict:
+        return {
+            "status": "collected",
+            "alert_time": alert_time.isoformat(),
+            "entity_host": HOST,
+            "truncated": truncated,
+            "window": {"complete": True},
+            "logs": [
+                {
+                    "_index": "wazuh-alerts-4.x-2026.10.20",
+                    "_id": f"id{i}",
+                    "_source": {
+                        "@timestamp": alert_time.isoformat(),
+                        "agent": {"name": HOST},
+                        "rule": {"id": str(100 + i), "description": f"event {i}", "level": 5},
+                    },
+                }
+                for i in range(3)
+            ],
+        }
+
+    truncated_digest, _ = _build_log_digest(
+        context(truncated=True), "alert body", {"event_id": "10"},
+        indicators=[], boundary=tb.in_memory(tenant_id="c00", investigation_id="run-trunc"),
+    )
+    assert "FLOOR" in (truncated_digest or ""), (
+        "the run recorded a capped read and the model was not told"
+    )
+
+    whole_digest, _ = _build_log_digest(
+        context(truncated=False), "alert body", {"event_id": "10"},
+        indicators=[], boundary=tb.in_memory(tenant_id="c00", investigation_id="run-whole"),
+    )
+    assert whole_digest, "the control produced no digest, so it proves nothing"
+    assert "FLOOR" not in whole_digest

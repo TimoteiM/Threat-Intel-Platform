@@ -106,6 +106,7 @@ def build(
     budget_tokens: int = 6000,
     pinned_keys: Sequence[str] = (),
     window_complete: bool = True,
+    retrieval_truncated: bool = False,
     only_pinned: bool = False,
     extra_fields: Sequence[str] = (),
     analyst_filters: Sequence[dict[str, Any]] = (),
@@ -198,6 +199,28 @@ def build(
         lines.append(
             f"{selection.omitted} event(s) were NOT included, for space. "
             "That is a ranking decision, not a judgement that they are benign."
+        )
+    if retrieval_truncated:
+        # **The retrieved count is a floor, and the header above reads like a
+        # total.** `Retrieved 500 event(s) in a 10-minute window` is what the
+        # model is told; on the run this was found on, the window held 664 and
+        # the read stopped at its 500-event cap. Measured across 120 days:
+        # 10,839 of 14,855 retrievals stopped at that cap, so this is the
+        # normal case rather than an edge.
+        #
+        # No number is given for what was missed, because none was asked for:
+        # `search_all`'s `track_total` is off for this path, so the window's
+        # true size is unknown here. Saying "more than these" without a count
+        # is the honest shape — an absence with its scope named, not a zero.
+        # The loop's own SIEM test already says the same thing in the same
+        # words ("a sample, not the population"), and the two paths disagreeing
+        # about their own completeness was the thing worth fixing.
+        lines.append(
+            "The read stopped at its hit cap, so the count above is a FLOOR, not the "
+            "window's total: more events matched than were retrieved, and how many more "
+            "was not measured. Do not describe the retrieved events as all the activity "
+            "in the window, and do not read the absence of an event here as evidence it "
+            "did not happen."
         )
     if not window_complete:
         lines.append(

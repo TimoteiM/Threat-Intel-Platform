@@ -1403,6 +1403,13 @@ def _build_log_digest(
             extra_fields=extra_fields,
             analyst_filters=log_filters,
             window_complete=bool((log_context.get("window") or {}).get("complete", True)),
+            # Two different incompletenesses, and the digest says which.
+            # `window_complete` is about TIME — a live alert whose window has
+            # not finished. `retrieval_truncated` is about COUNT — the read
+            # hit `alert_log_max_hits` and the window holds more. A run can be
+            # either, both or neither, and this one was count-truncated while
+            # time-complete, which is why one flag could not have covered it.
+            retrieval_truncated=bool(log_context.get("truncated")),
             # **On** by default since 2026-12-18. The old comment here said
             # "off by default… an analyst choosing costs nothing and aims
             # better than a ranking does", and the second half was true only

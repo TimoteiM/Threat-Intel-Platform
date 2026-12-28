@@ -313,6 +313,44 @@ def test_a_live_alert_says_its_context_is_incomplete():
     assert "had not happened yet" in digest
 
 
+def test_a_capped_read_says_its_count_is_a_floor():
+    """**The retrieved count reads like the window's total, and usually is not.**
+
+    The header says "Retrieved 500 event(s) in a 10-minute window", which a
+    model reasonably takes as what the window held. On the run that found this,
+    the window held 664 and the read stopped at `alert_log_max_hits`. Measured
+    across 120 days: 10,839 of 14,855 retrievals stopped at that cap, so the
+    unqualified reading was the normal case, not an edge.
+
+    Separate from `window_complete`, which is about time rather than count — a
+    run can be time-complete and count-truncated at once, as that one was.
+    """
+    digest, _, _ = _build([_event("a")], pivots=AlertPivots(),
+                                         alert_time=ALERT_TIME, budget_tokens=6000,
+                                         retrieval_truncated=True)
+    assert "FLOOR" in digest
+    assert "not the window's total" in digest
+    # Both consequences, not just one. The first version asserted only the
+    # second clause, and deleting the first — the one that stops the model
+    # calling the retrieved events the whole window — passed the test.
+    assert "Do not describe the retrieved events as all the activity" in digest
+    # The absence rule travels with it: fewer events retrieved must not read as
+    # fewer events having happened.
+    assert "do not read the absence of an event here as evidence it did not happen" in digest
+    # And no invented number — `track_total` is off for this path, so how many
+    # more matched is genuinely unmeasured and must not be stated as a figure.
+    assert "how many more was not measured" in digest
+
+
+def test_a_complete_read_makes_no_such_claim():
+    """The positive control. A line added to every digest teaches analysts and
+    models to skip it, and would make a complete window look partial."""
+    digest, _, _ = _build([_event("a")], pivots=AlertPivots(),
+                                         alert_time=ALERT_TIME, budget_tokens=6000)
+    assert "FLOOR" not in digest
+    assert "hit cap" not in digest
+
+
 def test_every_selected_event_keeps_its_opensearch_reference():
     events = [_event("a"), _event("b", rule_id="99", desc="other")]
     digest, result, _ = _build(events, pivots=AlertPivots(),
