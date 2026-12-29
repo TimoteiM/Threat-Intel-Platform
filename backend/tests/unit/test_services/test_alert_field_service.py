@@ -430,3 +430,75 @@ def test_the_linkage_service_uses_the_same_definition():
     from app.services import alert_case_linkage_service as linkage
 
     assert linkage._is_machine_account is afs.is_machine_account
+
+
+# ── the search anchor ─────────────────────────────────────────────────────────
+
+
+def _skewed_body() -> str:
+    """Alert EXP-97VD864, 2026-12-29: the agent's clock 2h10m behind.
+
+    Both stamps are explicitly UTC, so nothing is mis-parsed — the host simply
+    reports an earlier time than the manager recorded the alert under, which is
+    what a buffered or skewed agent looks like.
+    """
+    return (
+        "Time: 2026-12-29T10:41:05.474+0200 | 2026-12-29T08:40:11.103Z UTC\n"
+        "agent.name: EXP-97VD864\n"
+        "data.win.system.systemTime: 2026-12-29T06:30:26.9017692Z\n"
+        "data.win.eventdata.utcTime: 2026-12-29 06:30:26.900\n"
+    )
+
+
+def test_the_event_time_is_still_the_hosts_own_clock():
+    """The anchor change must not move `event_time`. It answers a different
+    question — when did this happen — and the host is the authority on it."""
+    found = afs.event_time_of(_skewed_body())
+    assert found is not None
+    assert found.astimezone(timezone.utc).hour == 6
+    assert found.astimezone(timezone.utc).minute == 30
+
+
+def test_the_search_anchor_is_the_stamp_the_store_is_indexed_by():
+    """**The defect this exists for.** The host said 06:30Z, the manager
+    recorded 08:40Z, and every window built on the host's clock landed two
+    hours from the alert: five SIEM tests returned a confident zero while ten
+    file writes by the alert's own process sat in the other window."""
+    anchor = afs.search_anchor_of(_skewed_body(), event_time=afs.event_time_of(_skewed_body()))
+
+    assert anchor.at is not None
+    assert anchor.at.astimezone(timezone.utc).hour == 8
+    assert anchor.source == "alert header"
+    assert anchor.skewed is True
+    assert 7_700 < anchor.skew_seconds < 7_900, anchor.skew_seconds
+    assert "will not line up" in (anchor.describe() or "")
+
+
+def test_an_agreeing_clock_is_not_called_skewed():
+    """The control. 97% of alerts have the two stamps within seconds, and a
+    caveat printed on all of them is a caveat nobody reads."""
+    body = (
+        "Time: 2026-12-29T10:41:05.474+0200 | 2026-12-29T08:41:04.103Z UTC\n"
+        "data.win.system.systemTime: 2026-12-29T08:41:05.0000000Z\n"
+    )
+    anchor = afs.search_anchor_of(body, event_time=afs.event_time_of(body))
+    assert anchor.skewed is False
+    assert anchor.describe() is None
+    assert anchor.skew_seconds is not None and anchor.skew_seconds < 120
+
+
+def test_a_body_with_no_header_falls_back_to_the_host_and_says_nothing_was_compared():
+    """`None`, not `0.0`: "the clocks agree" and "there was no second clock"
+    are different facts, and only one of them licenses trusting the window."""
+    body = "data.win.system.systemTime: 2026-12-29T06:30:26.9017692Z\n"
+    anchor = afs.search_anchor_of(body, event_time=afs.event_time_of(body))
+    assert anchor.source == "host clock"
+    assert anchor.skew_seconds is None
+    assert anchor.skewed is False
+
+
+def test_no_stamp_anywhere_is_no_anchor_rather_than_now():
+    """A window around `now` searches somewhere the alert never was and comes
+    back empty, which is indistinguishable from a zero that means something."""
+    anchor = afs.search_anchor_of("nothing resembling a timestamp", event_time=None)
+    assert anchor.at is None

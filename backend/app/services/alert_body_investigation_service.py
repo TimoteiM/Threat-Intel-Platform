@@ -453,7 +453,9 @@ def run_alert_body_investigation(
             # and the loop records that honestly rather than searching the
             # estate unscoped.
             entity_host=entity_host or (log_context or {}).get("entity_host"),
-            alert_time=event_time or _loop_alert_time(log_context),
+            alert_time=_loop_window_anchor(
+                alert_body, event_time=event_time, log_context=log_context
+            ),
             enrichment_summary=_loop_enrichment_summary(reports),
             playbook_questions=_loop_playbook_questions(alert_fields),
             # The run's own boundary, the same one the report and the log
@@ -1487,6 +1489,32 @@ def _token_counts(boundary: Any) -> dict[str, int]:
 # Small and deterministic on purpose. The loop takes plain data rather than
 # this module's internals so it stays testable without the pipeline, and these
 # three are the whole adapter between them.
+
+
+def _loop_window_anchor(
+    alert_body: str, *, event_time: "datetime | None", log_context: dict | None
+) -> "datetime | None":
+    """Where the loop's SIEM tests centre their window.
+
+    Two rules in one place, because they were two lines in a call nobody could
+    test without reading the source:
+
+    1. **The run column first, the log context second.** The column is written
+       at ingest; the context resolves a time only when collection succeeded.
+    2. **Then anchored on the stamp the store is indexed by** — the manager's,
+       not the host's. The loop searches a 120-minute window, so a host two
+       hours out put all five of its tests somewhere the alert never was and
+       returned five confident zeros. One function with the log window, not a
+       second rule that drifts from it. See
+       `alert_field_service.search_anchor_of`.
+
+    `None` stays `None`: the loop refuses to search rather than defaulting to
+    now, and that refusal is what lets any zero from it mean anything.
+    """
+    from app.services.alert_field_service import search_anchor_of
+
+    host_time = event_time or _loop_alert_time(log_context)
+    return search_anchor_of(alert_body or "", event_time=host_time).at or host_time
 
 
 def _loop_alert_time(log_context: dict | None) -> "datetime | None":

@@ -47,7 +47,11 @@ from typing import Any, Iterable, Sequence
 from app.config import get_settings
 from app.services import opensearch_client as osc
 from app.services import opensearch_tenants
-from app.services.alert_field_service import MANAGER_AGENT_ID, looks_like_host
+from app.services.alert_field_service import (
+    MANAGER_AGENT_ID,
+    looks_like_host,
+    search_anchor_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -699,6 +703,14 @@ def collect_for_alert(
         context.reason = "The alert carried no parseable event time, so there is no window to read."
         return context
 
+    # **The window is centred on the stamp the store is indexed by**, which is
+    # the manager's, not the host's. `event_time` is the host's own clock and
+    # stays the answer to "when did this happen"; it is the wrong anchor for
+    # "where do I look", and on a skewed agent the difference is the whole
+    # window. See `alert_field_service.search_anchor_of`.
+    anchor = search_anchor_of(alert_body or "", event_time=event_time)
+    pivot = anchor.at or event_time
+
     device = device_of(entity_host, alert_fields=alert_fields)
     principal = principal_of(entity_user, alert_body=alert_body)
     context.selectors = {
@@ -712,7 +724,7 @@ def collect_for_alert(
         },
     }
 
-    window = window_for(event_time, minutes=window_minutes, now=now)
+    window = window_for(pivot, minutes=window_minutes, now=now)
     effective_start = start_override or window.start
     # Never shorter than the window's own coverage: an override asking for
     # less than the alert's window would silently narrow it.
@@ -720,6 +732,14 @@ def collect_for_alert(
     context.read_until = read_until
     context.window = {
         "event_time": event_time.astimezone(timezone.utc).isoformat(),
+        # What the window is actually centred on, and how far the host's clock
+        # sits from it. Recorded beside the window rather than only logged: a
+        # reader who sees "0 events" has to be able to see whether the host's
+        # own timestamps line up with what was searched.
+        "anchored_on": pivot.astimezone(timezone.utc).isoformat(),
+        "anchor_source": anchor.source,
+        "host_clock_skew_seconds": anchor.skew_seconds,
+        "host_clock_skewed": anchor.skewed,
         "start": window.start.astimezone(timezone.utc).isoformat(),
         "end": window.end.astimezone(timezone.utc).isoformat(),
         "covered_until": window.covered_until.astimezone(timezone.utc).isoformat(),
@@ -787,7 +807,7 @@ def collect_for_alert(
             tenant_values=tenant_values,
             start=effective_start,
             end=read_until,
-            pivot=event_time,
+            pivot=pivot,
             page_size=int(settings.alert_log_page_size),
             budget=int(max_hits if max_hits is not None else settings.alert_log_max_hits),
             use_pit=bool(getattr(settings, "opensearch_use_point_in_time", True)),
@@ -829,6 +849,19 @@ def collect_for_alert(
         "max_hits": int(max_hits if max_hits is not None else settings.alert_log_max_hits),
         "queried_from": effective_start.astimezone(timezone.utc).isoformat(),
         "queried_to": window.covered_until.astimezone(timezone.utc).isoformat(),
+        # What the window was centred on, beside the field it was centred in.
+        # It lives here rather than only in `context.window` because the window
+        # is rebuilt from three DB columns on every later read, and anything
+        # not persisted is gone by the time a report asks — which is how a
+        # caveat ends up attached to nothing. `sources` is already the record
+        # of how the query was made.
+        "anchor": {
+            "at": pivot.astimezone(timezone.utc).isoformat(),
+            "source": anchor.source,
+            "host_clock_skew_seconds": anchor.skew_seconds,
+            "host_clock_skewed": anchor.skewed,
+            "event_time": event_time.astimezone(timezone.utc).isoformat(),
+        },
     }
     # A refused point-in-time makes this window narrower than it claims, so it
     # downgrades the status the same way an incomplete window does. Previously

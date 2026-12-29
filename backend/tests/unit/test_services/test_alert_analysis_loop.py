@@ -457,14 +457,44 @@ class TestTheWindowMustBeTheAlertsOwn:
         assert (seen["end"] - WHEN).total_seconds() == loop.TEST_WINDOW_MINUTES * 60
 
     def test_the_pipeline_prefers_the_run_column_for_the_time_too(self):
-        import inspect
-
+        """Behaviour, not source text. The previous version asserted the exact
+        line, so it failed when the anchor fix wrapped it — blocking a
+        refactor rather than catching a defect."""
         from app.services import alert_body_investigation_service as svc
 
-        source = inspect.getsource(svc)
-        call = source[source.index("loop_service.run_loop("):]
-        call = call[: call.index("\n        )")]
-        assert "alert_time=event_time or _loop_alert_time(log_context)" in call
+        column = datetime(2026, 9, 23, 12, 0, tzinfo=timezone.utc)
+        context = {"alert_time": "2026-09-23T03:00:00+00:00"}
+
+        assert svc._loop_window_anchor("", event_time=column, log_context=context) == column
+        # And the context is the fallback, not dead weight.
+        assert svc._loop_window_anchor(
+            "", event_time=None, log_context=context
+        ) == datetime(2026, 9, 23, 3, 0, tzinfo=timezone.utc)
+
+    def test_the_pipeline_anchors_on_the_stamp_the_store_is_indexed_by(self):
+        """**What this window search was getting wrong.** The run column holds
+        the host's clock. On a skewed agent that is not where the events are:
+        alert EXP-97VD864 had Sysmon at 06:30Z and the manager at 08:40Z, and
+        all five tests searched the empty hour."""
+        from app.services import alert_body_investigation_service as svc
+
+        body = (
+            "Time: 2026-12-29T10:41:05.474+0200 | 2026-12-29T08:40:11.103Z UTC\n"
+            "data.win.system.systemTime: 2026-12-29T06:30:26.9017692Z\n"
+        )
+        anchored = svc._loop_window_anchor(
+            body,
+            event_time=datetime(2026, 12, 29, 6, 30, 26, tzinfo=timezone.utc),
+            log_context=None,
+        )
+        assert anchored is not None and anchored.astimezone(timezone.utc).hour == 8
+
+    def test_an_alert_with_no_time_anywhere_still_refuses(self):
+        """The refusal above is what makes a zero meaningful; it must survive
+        the anchor landing on top of it."""
+        from app.services import alert_body_investigation_service as svc
+
+        assert svc._loop_window_anchor("no stamps", event_time=None, log_context=None) is None
 
 
 class TestATestMustReturnEvidence:

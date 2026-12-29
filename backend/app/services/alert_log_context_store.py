@@ -191,6 +191,23 @@ def for_run(db: Session, run_id: uuid.UUID) -> AlertLogContext | None:
     ).scalars().first()
 
 
+def _anchor_fields(row: AlertLogContext) -> dict[str, Any]:
+    """The window's anchor, as the collector recorded it in `sources`.
+
+    An older row has no `anchor` key — it was collected before the window had
+    a recorded anchor at all. That reads as absent, never as "the clocks
+    agreed": `host_clock_skewed` is `None` there, not `False`.
+    """
+    anchor = ((row.sources or {}).get("anchor") or {}) if row.sources else {}
+    return {
+        "event_time": anchor.get("event_time"),
+        "anchored_on": anchor.get("at"),
+        "anchor_source": anchor.get("source"),
+        "host_clock_skew_seconds": anchor.get("host_clock_skew_seconds"),
+        "host_clock_skewed": anchor.get("host_clock_skewed"),
+    }
+
+
 def as_payload(row: AlertLogContext | None, *, include_logs: bool = True) -> dict[str, Any]:
     """The shape the run report and the API show."""
     if row is None:
@@ -205,6 +222,11 @@ def as_payload(row: AlertLogContext | None, *, include_logs: bool = True) -> dic
             "end": _aware(row.window_end).isoformat(),
             "covered_until": _aware(row.covered_until).isoformat(),
             "complete": _aware(row.covered_until) >= _aware(row.window_end),
+            # Carried back out of `sources`, where the collector persisted it:
+            # the three columns above say where the window was, and nothing in
+            # them says what it was centred on or whether the host's clock
+            # agreed. A reader of "0 events" needs both.
+            **_anchor_fields(row),
         },
         "selectors": row.selectors or {},
         "sources": row.sources or {},

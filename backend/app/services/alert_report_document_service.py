@@ -658,7 +658,27 @@ def _analyst_sections(payload: dict[str, Any], *, include_narrative: bool = True
     #      Every number here is about what was looked at, so a reader can tell
     #      a finding from the absence of one.
     truncated = bool(log_context.get("truncated"))
-    scope_rows = [
+    window = log_context.get("window") or {}
+    # The host's clock against the stamp the store is indexed by. Printed only
+    # when it matters: a reader looking at "0 events" needs to know whether the
+    # timestamps in the alert body line up with what was searched, and on a
+    # skewed agent they do not.
+    skew_seconds = window.get("host_clock_skew_seconds")
+    skew_row = (
+        [{
+            "label": "Host clock against the recorded time",
+            "value": (
+                f"{float(skew_seconds) / 60:.0f} minutes apart — the search was "
+                f"centred on the time the alert was recorded under, which is "
+                f"what the log store is indexed by, so timestamps written by "
+                f"the host itself will not line up with it"
+            ),
+            "absent_reason": None,
+        }]
+        if window.get("host_clock_skewed") and skew_seconds is not None
+        else []
+    )
+    scope_rows = skew_row + [
         {"label": "Log store status", "value": _text(log_context.get("status")) or None,
          "absent_reason": None},
         {"label": "Events retrieved around the alert",

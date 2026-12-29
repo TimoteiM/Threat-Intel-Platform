@@ -703,3 +703,119 @@ def test_a_side_that_cannot_spend_its_half_gives_it_to_the_other():
     )
     budgets = {order: limit for _, _, order, limit in client.calls}
     assert budgets["asc"] > 10, budgets
+
+
+# ── the search anchor ─────────────────────────────────────────────────────────
+
+
+SKEWED_BODY = (
+    "Time: 2026-09-23T14:00:00.000+0200 | 2026-09-23T12:00:00.000Z UTC\n"
+    "data.win.system.systemTime: 2026-09-23T09:50:00.0000000Z\n"
+)
+
+
+def _window_of(client, **overrides):
+    kwargs = dict(
+        event_time=EVENT, entity_host="expsccm01", entity_user=None,
+        alert_fields={"agent_id": "1173"}, now=EVENT + timedelta(hours=1),
+        client=client, settings=Settings(),
+    )
+    kwargs.update(overrides)
+    return lc.collect_for_alert(**kwargs)
+
+
+def test_the_window_follows_the_stamp_the_store_is_indexed_by():
+    """**The seam, not the halves.** `search_anchor_of` returning the right
+    time changes nothing unless the window is actually built on it — and the
+    window was built on `event_time`, two hours away, for every skewed agent.
+    """
+    client = FakeClient(FakeResult([_hit("a")]))
+    # The host's own clock says 09:50; the alert was recorded under 12:00.
+    ctx = _window_of(client, event_time=datetime(2026, 9, 23, 9, 50, tzinfo=timezone.utc),
+                     alert_body=SKEWED_BODY)
+
+    assert ctx.window["anchored_on"].startswith("2026-09-23T12:00")
+    assert ctx.window["start"].startswith("2026-09-23T11:50")
+    assert ctx.window["end"].startswith("2026-09-23T12:10")
+    # `event_time` is untouched: it answers a different question.
+    assert ctx.window["event_time"].startswith("2026-09-23T09:50")
+    assert ctx.window["host_clock_skewed"] is True
+    assert ctx.window["host_clock_skew_seconds"] == pytest.approx(7800, abs=60)
+
+
+def test_an_agreeing_clock_leaves_the_window_where_it_was():
+    """The control. If this moved, the change would be rewriting every window,
+    not just the skewed ones."""
+    client = FakeClient(FakeResult([_hit("a")]))
+    body = (
+        "Time: 2026-09-23T14:00:00.000+0200 | 2026-09-23T12:00:00.000Z UTC\n"
+        "data.win.system.systemTime: 2026-09-23T12:00:00.0000000Z\n"
+    )
+    ctx = _window_of(client, alert_body=body)
+
+    assert ctx.window["start"].startswith("2026-09-23T11:50")
+    assert ctx.window["end"].startswith("2026-09-23T12:10")
+    assert ctx.window["host_clock_skewed"] is False
+
+
+def test_a_body_with_no_header_keeps_the_event_time_as_the_anchor():
+    """Nothing to compare against, so nothing is claimed and nothing moves."""
+    client = FakeClient(FakeResult([_hit("a")]))
+    ctx = _window_of(client, alert_body="data.win.system.systemTime: 2026-09-23T12:00:00Z\n")
+
+    assert ctx.window["anchored_on"].startswith("2026-09-23T12:00")
+    assert ctx.window["anchor_source"] == "host clock"
+    assert ctx.window["host_clock_skew_seconds"] is None
+    assert ctx.window["host_clock_skewed"] is False
+
+
+def test_the_anchor_survives_the_round_trip_through_the_row():
+    """**Anything not persisted is gone when the report asks.**
+
+    `as_payload` rebuilds the window from three columns, so a caveat recorded
+    only on the in-memory context is attached to nothing by the time a reader
+    sees the count it qualifies.
+    """
+    from types import SimpleNamespace
+
+    from app.services import alert_log_context_store as store
+
+    row = SimpleNamespace(
+        status="collected", reason=None, logs=[{"_id": "a"}], truncated=False,
+        window_start=datetime(2026, 9, 23, 11, 50, tzinfo=timezone.utc),
+        window_end=datetime(2026, 9, 23, 12, 10, tzinfo=timezone.utc),
+        covered_until=datetime(2026, 9, 23, 12, 10, tzinfo=timezone.utc),
+        selectors={}, attempts=1, logs_at_analysis=None, analysed_at=None,
+        sources={"anchor": {
+            "at": "2026-09-23T12:00:00+00:00", "source": "alert header",
+            "host_clock_skew_seconds": 7800.0, "host_clock_skewed": True,
+            "event_time": "2026-09-23T09:50:00+00:00",
+        }},
+    )
+    window = store.as_payload(row, include_logs=False)["window"]
+
+    assert window["anchored_on"] == "2026-09-23T12:00:00+00:00"
+    assert window["event_time"] == "2026-09-23T09:50:00+00:00"
+    assert window["host_clock_skewed"] is True
+    assert window["host_clock_skew_seconds"] == 7800.0
+
+
+def test_a_row_collected_before_anchors_existed_claims_nothing():
+    """`None`, not `False`: a row with no recorded anchor did not measure the
+    clocks and must not read as having found them in agreement."""
+    from types import SimpleNamespace
+
+    from app.services import alert_log_context_store as store
+
+    row = SimpleNamespace(
+        status="collected", reason=None, logs=[], truncated=False,
+        window_start=datetime(2026, 9, 23, 11, 50, tzinfo=timezone.utc),
+        window_end=datetime(2026, 9, 23, 12, 10, tzinfo=timezone.utc),
+        covered_until=datetime(2026, 9, 23, 12, 10, tzinfo=timezone.utc),
+        selectors={}, attempts=1, logs_at_analysis=None, analysed_at=None,
+        sources={"indices": ["wazuh-alerts-4.x-2026.09.23"]},
+    )
+    window = store.as_payload(row, include_logs=False)["window"]
+
+    assert window["host_clock_skewed"] is None
+    assert window["anchored_on"] is None

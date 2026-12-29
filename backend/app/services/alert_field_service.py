@@ -28,6 +28,7 @@ import logging
 import re
 
 from app.services import body_provenance
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -583,6 +584,10 @@ _STAMP_STATS: dict[str, float] = {
     "naive_stamps_chosen": 0,
     # A host whose clock is ahead of the manager that reported it.
     "host_clock_ahead": 0,
+    # A host whose clock is *behind* by more than a log window. Legitimate as an
+    # event time — an event cannot postdate its processing — and still the wrong
+    # place to centre a search. See `search_anchor_of`.
+    "host_clock_behind_a_window": 0,
 }
 
 
@@ -755,3 +760,100 @@ def event_time_of(alert_body: str, *, fallback: datetime | None = None) -> datet
         return found
 
     return reported_at or fallback
+
+
+# ── The search anchor ─────────────────────────────────────────────────────────
+#
+# `event_time_of` answers "when did this happen on the host", and prefers the
+# host's own clock for it. That is the right answer to that question and the
+# wrong place to centre a log search, because the store is not indexed by the
+# host's clock — it is indexed by the manager's `timestamp`, the stamp on the
+# alert's own `Time:` header. The two are normally the same second. When they
+# are not, every window-scoped query lands somewhere the alert never was and
+# comes back empty, and an empty answer from the wrong window reads exactly
+# like an empty answer that means something.
+#
+# Measured 2026-12-29 over the last 4,000 completed runs, |header − event_time|:
+# p50 1.5s, p90 44.5s, p99 3,014s, max 26,128s. 7.2% over a minute, 2.9% over
+# ten minutes — the log window's half-width — and 0.7% over an hour, which is
+# the analysis loop's. Alert EXP-97VD864 was one of the 0.7%: Sysmon said
+# 06:30:26Z, the manager said 08:41:05Z, and all five of the loop's SIEM tests
+# returned a confident zero from two hours away. The same queries on the
+# manager's stamp returned 10 file writes by the alert's own process and 41
+# installer records.
+
+#: Beyond this the host's clock is far enough out to move a search off the
+#: event. Ten minutes is `alert_log_context_service`'s own half-window: inside
+#: it the anchor choice cannot change which events a window holds.
+SEARCH_ANCHOR_SKEW_NOTABLE = timedelta(minutes=10)
+
+
+@dataclass(frozen=True)
+class SearchAnchor:
+    """Where to centre a log search, and how far the host's clock was from it.
+
+    The skew is returned beside the anchor rather than logged and dropped,
+    because a caller that reports "0 events" has to be able to say whether the
+    host's clock was trustworthy — the number and its caveat travel together or
+    the caveat gets lost.
+    """
+
+    #: The time to search around. `None` only when the alert carries neither
+    #: stamp, which is "no window", never "now".
+    at: datetime | None
+    #: Which stamp it came from: the manager's header, or the host's own clock
+    #: when the body carries no header to prefer.
+    source: str
+    #: |manager − host|, in seconds. `None` when only one of the two exists, so
+    #: "they agree" and "there was nothing to compare" stay different facts.
+    skew_seconds: float | None
+
+    @property
+    def skewed(self) -> bool:
+        """Whether the host's clock is far enough out to have moved a window."""
+        return (
+            self.skew_seconds is not None
+            and self.skew_seconds > SEARCH_ANCHOR_SKEW_NOTABLE.total_seconds()
+        )
+
+    def describe(self) -> str | None:
+        """The caveat to put beside a count, or `None` when there is none."""
+        if not self.skewed or self.skew_seconds is None:
+            return None
+        return (
+            f"This host's own clock is {self.skew_seconds / 60:.0f} minutes from "
+            f"the time the alert was recorded under. The search was centred on "
+            f"the recorded time, which is what the log store is indexed by; "
+            f"timestamps the host wrote will not line up with it."
+        )
+
+
+def search_anchor_of(
+    alert_body: str, *, event_time: datetime | None = None
+) -> SearchAnchor:
+    """Where to centre a log search for this alert.
+
+    The manager's stamp wins, because it is the one the store is indexed by.
+    The host's clock is the fallback, for a body that carries no header — then
+    there is no second stamp, so there is nothing to compare and `skew_seconds`
+    is `None` rather than `0.0`.
+    """
+    reported_at = _reported_at(str(alert_body or "")[:200_000])
+    host_time = event_time
+    if host_time is not None and host_time.tzinfo is None:
+        host_time = host_time.replace(tzinfo=timezone.utc)
+
+    if reported_at is None:
+        return SearchAnchor(at=host_time, source="host clock", skew_seconds=None)
+    if host_time is None:
+        return SearchAnchor(at=reported_at, source="alert header", skew_seconds=None)
+
+    skew = abs((reported_at - host_time).total_seconds())
+    if skew > SEARCH_ANCHOR_SKEW_NOTABLE.total_seconds():
+        _STAMP_STATS["host_clock_behind_a_window"] += 1
+        logger.warning(
+            "Host clock %.0fs from the alert's recorded time; searching around "
+            "the recorded time %s, not the host's %s",
+            skew, reported_at.isoformat(), host_time.isoformat(),
+        )
+    return SearchAnchor(at=reported_at, source="alert header", skew_seconds=skew)
