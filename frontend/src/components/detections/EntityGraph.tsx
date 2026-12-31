@@ -199,6 +199,54 @@ export function fitReadable(cy: Core, padding = 40): boolean {
   return false;
 }
 
+/** How tall the canvas is when the frame is not filling the screen. */
+export const INLINE_CANVAS_HEIGHT = 560;
+
+/** The fullscreen frame: a column of rows, where each row states for itself
+ *  whether it takes the spare height.
+ *
+ *  This used to be `grid-template-rows: auto minmax(0, 1fr) auto`, which gives
+ *  the spare height to whichever child happens to sit in the second row. That
+ *  was the canvas until a search box was added above it; then the search box
+ *  inherited the whole screen, the input floated in the middle of an empty
+ *  field, and the drawing was squeezed into a strip along the bottom. Nothing
+ *  in the template named the canvas, so nothing objected.
+ *
+ *  Flex instead: `canvasRowStyle` is the only row that asks to grow, so a row
+ *  added before or after it changes nothing. */
+export function frameStyle(fullscreen: boolean): React.CSSProperties {
+  if (!fullscreen) return { display: "grid", gap: 10 };
+  return {
+    position: "fixed",
+    inset: 0,
+    zIndex: 1000,
+    display: "flex",
+    flexDirection: "column",
+    gap: 10,
+    padding: 12,
+    background: "var(--surface, #1a1b1e)",
+  };
+}
+
+/** A row of the frame that is only as tall as its content. */
+export const FIXED_ROW: React.CSSProperties = { flexGrow: 0, flexShrink: 0 };
+
+/** The canvas and its side panel: the one row that grows.
+ *
+ *  `flex: 1 1 0` claims the spare height; the single `minmax(0, 1fr)` row
+ *  passes it on, so the `height: 100%` on the Cytoscape container has a
+ *  definite height to be a percentage of rather than falling back to auto. */
+export function canvasRowStyle(fullscreen: boolean, selected: boolean): React.CSSProperties {
+  return {
+    display: "grid",
+    gridTemplateColumns: selected ? "minmax(0, 1fr) 320px" : "minmax(0, 1fr)",
+    gridTemplateRows: fullscreen ? "minmax(0, 1fr)" : undefined,
+    gap: 10,
+    minHeight: 0,
+    flex: fullscreen ? "1 1 0" : undefined,
+  };
+}
+
 /** The stylesheet, lifted to module scope so it can be validated without a
  *  renderer. Cytoscape checks every selector and style key when it builds a
  *  graph, and jsdom has no canvas to build one on — so a headless instance
@@ -906,24 +954,8 @@ export default function EntityGraph({
 
       {/* The frame that goes fullscreen: controls, canvas, side panel and
           legend together, so nothing an analyst was using disappears. */}
-      <div
-        ref={frame}
-        style={
-          fullscreen
-            ? {
-                position: "fixed",
-                inset: 0,
-                zIndex: 1000,
-                display: "grid",
-                gridTemplateRows: "auto minmax(0, 1fr) auto",
-                gap: 10,
-                padding: 12,
-                background: "var(--surface, #1a1b1e)",
-              }
-            : { display: "grid", gap: 10 }
-        }
-      >
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+      <div ref={frame} style={frameStyle(fullscreen)}>
+        <div style={{ ...FIXED_ROW, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           {controls}
           {(["narrative", "topology", "timeline"] as Mode[]).map((m) => (
             <button
@@ -987,7 +1019,7 @@ export default function EntityGraph({
             here". Matches get a ring; nothing is hidden, because a graph that
             removes what does not match stops being a picture of the incident
             and starts being a picture of the query. */}
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+        <div style={{ ...FIXED_ROW, display: "flex", gap: 8, alignItems: "center" }}>
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -1012,15 +1044,9 @@ export default function EntityGraph({
           ) : null}
         </div>
 
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: selected ? "minmax(0, 1fr) 320px" : "minmax(0, 1fr)",
-            gap: 10,
-            minHeight: 0,
-          }}
-        >
-          <div style={{ position: "relative", height: fullscreen ? "100%" : 560 }}>
+        {/* The canvas and its side panel: the row that grows. */}
+        <div style={canvasRowStyle(fullscreen, Boolean(selected))}>
+          <div style={{ position: "relative", height: fullscreen ? "100%" : INLINE_CANVAS_HEIGHT }}>
             <div
               ref={container}
               style={{
@@ -1309,7 +1335,7 @@ function Detail({
         borderRadius: 8,
         padding: 12,
         fontSize: 12,
-        maxHeight: fill ? "100%" : 560,
+        maxHeight: fill ? "100%" : INLINE_CANVAS_HEIGHT,
         overflow: "auto",
       }}
     >

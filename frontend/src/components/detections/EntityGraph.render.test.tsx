@@ -24,11 +24,15 @@ import { render, screen } from "@testing-library/react";
 import cytoscape from "cytoscape";
 
 import {
+  FIXED_ROW,
   GRAPH_STYLE,
+  INLINE_CANVAS_HEIGHT,
   Legend,
   MAX_FIT_ZOOM,
   MIN_READABLE_ZOOM,
+  canvasRowStyle,
   fitReadable,
+  frameStyle,
 } from "./EntityGraph";
 import { CANVAS, FAMILIES, accentOf } from "./graphLook";
 
@@ -278,5 +282,58 @@ describe("the readability floor", () => {
     expect(out.overflowed).toBe(false);
     expect(out.pans).toEqual([]);
     expect(out.centred).toBe(0);
+  });
+});
+
+describe("the fullscreen frame", () => {
+  // jsdom does no layout, so nothing here can measure a pixel. What it can
+  // check is the rule the pixels came out of: which row of the frame claims
+  // the spare height. That is exactly what was wrong — the frame handed it
+  // out by position (`grid-template-rows: auto minmax(0, 1fr) auto`), the
+  // search box was added above the canvas, and the search box took the
+  // screen. See [[silent-registries-when-adding-a-feature]]: a list keyed by
+  // position stops applying the moment the thing it describes moves.
+
+  it("gives the spare height to the canvas row and to nothing else", () => {
+    const frame = frameStyle(true);
+    const canvas = canvasRowStyle(true, false);
+
+    expect(canvas.flex).toBe("1 1 0");
+    expect(FIXED_ROW.flexGrow).toBe(0);
+
+    // The frame must not allocate height positionally: with a row template,
+    // a row added or reordered silently changes who grows.
+    expect(frame.display).toBe("flex");
+    expect(frame.flexDirection).toBe("column");
+    expect(frame.gridTemplateRows).toBeUndefined();
+    expect(frame.gridTemplateAreas).toBeUndefined();
+  });
+
+  it("passes that height on to the canvas rather than stopping at the row", () => {
+    // The container inside is `height: 100%`. A percentage of an auto-sized
+    // grid row is indefinite and falls back to auto, which is how a
+    // full-height row can still hold a short canvas.
+    expect(canvasRowStyle(true, false).gridTemplateRows).toBe("minmax(0, 1fr)");
+    expect(canvasRowStyle(true, false).minHeight).toBe(0);
+  });
+
+  it("leaves the inline graph on its fixed height", () => {
+    // The control: neither clamp of the fullscreen case may leak into the
+    // page, where the graph sits in a column of other content and a row that
+    // grew would push the rest of the report off the screen.
+    const frame = frameStyle(false);
+    const canvas = canvasRowStyle(false, false);
+
+    expect(frame.position).toBeUndefined();
+    expect(frame.display).toBe("grid");
+    expect(canvas.flex).toBeUndefined();
+    expect(canvas.gridTemplateRows).toBeUndefined();
+    expect(INLINE_CANVAS_HEIGHT).toBe(560);
+  });
+
+  it("keeps the side panel a fixed column in both", () => {
+    expect(canvasRowStyle(true, true).gridTemplateColumns).toBe("minmax(0, 1fr) 320px");
+    expect(canvasRowStyle(false, true).gridTemplateColumns).toBe("minmax(0, 1fr) 320px");
+    expect(canvasRowStyle(true, false).gridTemplateColumns).toBe("minmax(0, 1fr)");
   });
 });
