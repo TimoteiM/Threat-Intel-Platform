@@ -4,7 +4,7 @@ import { stampLines } from "./exportStamp";
 
 describe("the PNG caption", () => {
   it("names the ATT&CK release the technique names came from", () => {
-    const lines = stampLines({ caseNumber: 1440, attackVersion: "19.2" });
+    const lines = stampLines({ subject: "Case #1440", attackVersion: "19.2" });
     expect(lines[0]).toContain("Case #1440");
     expect(lines[0]).toContain("MITRE ATT&CK Enterprise 19.2");
   });
@@ -12,7 +12,7 @@ describe("the PNG caption", () => {
   it("says the release is not stated rather than inventing one", () => {
     // Not "unknown": a name with no release behind it cannot be checked
     // against anything, and that is the thing worth saying.
-    const lines = stampLines({ caseNumber: 71, attackVersion: null });
+    const lines = stampLines({ subject: "Case #71", attackVersion: null });
     expect(lines[0]).toContain("ATT&CK release not stated");
     expect(lines[0]).not.toContain("unknown");
   });
@@ -41,7 +41,7 @@ describe("the PNG caption", () => {
 
   it("says nothing about counts that are zero", () => {
     const lines = stampLines({
-      caseNumber: 1440, attackVersion: "19.2", retiredDrawn: 0, unnameableDrawn: 0,
+      subject: "Case #1440", attackVersion: "19.2", retiredDrawn: 0, unnameableDrawn: 0,
     });
     expect(lines.length).toBe(1);
   });
@@ -57,7 +57,21 @@ describe("the PNG caption", () => {
     expect(lines[lines.length - 1]).toBe("exported 2026-10-12 15:40 UTC");
   });
 
-  it("still names the graph when there is no case number", () => {
-    expect(stampLines({ attackVersion: "19.2" })[0]).toContain("Case graph");
+  it("falls back to naming the kind of picture, not a case", () => {
+    // The caller writes the subject out: a case says "Case #61", an alert's
+    // correlation graph says its host and date. With neither, the caption must
+    // not claim it is a case graph — the file leaves the product, and a false
+    // label on it is worse than a vague one.
+    expect(stampLines({ attackVersion: "19.2" })[0]).toContain("Entity graph");
+    expect(stampLines({ attackVersion: "19.2" })[0]).not.toContain("Case");
+  });
+
+  it("stamps the subject the caller gave it, whatever gathered the alerts", () => {
+    const lines = stampLines({
+      subject: "EXP-3XYZCK3 · 31 Dec 2026 · 24h either side",
+      attackVersion: "19.2",
+    });
+    expect(lines[0]).toContain("EXP-3XYZCK3");
+    expect(lines[0]).toContain("24h either side");
   });
 });

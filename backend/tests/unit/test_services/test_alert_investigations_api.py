@@ -1407,3 +1407,92 @@ def test_the_document_route_serves_the_model_the_pdf_renders(monkeypatch):
     assert [section["id"] for section in document["sections"]] == [
         "what_happened", "at_risk", "established", "open", "decisions",
     ]
+
+
+# --- the correlation graph route ---------------------------------------------
+
+
+def _graph_client(monkeypatch, run, captured):
+    """The correlation-graph route alone, with the service stubbed.
+
+    Through the socket rather than by calling the handler: the `hours` bounds
+    and the `scope` pattern are enforced by FastAPI, not by the handler body,
+    so a direct call would never reach the check a bad query string has to fail
+    at. See [[check-the-layer-that-acts]] and [[test-the-seam-not-the-halves]].
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.dependencies import get_db
+
+    async def fake_scoped(db, run_id, request):
+        return run
+
+    async def fake_build(db, the_run, *, hours, scope):
+        captured.update({"run": the_run, "hours": hours, "scope": scope})
+        return {"nodes": [], "edges": [], "scope": scope, "window_hours": hours}
+
+    monkeypatch.setattr(api, "_get_run_scoped", fake_scoped)
+    monkeypatch.setattr(api, "build_correlation_graph", fake_build)
+
+    app = FastAPI()
+    app.include_router(api.router)
+    app.dependency_overrides[get_db] = lambda: None
+    return TestClient(app)
+
+
+def test_the_correlation_graph_defaults_to_a_day_either_side(monkeypatch):
+    run = _run()
+    captured: dict = {}
+    client = _graph_client(monkeypatch, run, captured)
+
+    response = client.get(f"/api/alert-investigations/{run.id}/correlation-graph")
+
+    assert response.status_code == 200, response.text
+    assert captured["hours"] == 24
+    assert captured["scope"] == "all"
+
+
+def test_the_correlation_graph_takes_a_window_and_a_scope(monkeypatch):
+    run = _run()
+    captured: dict = {}
+    client = _graph_client(monkeypatch, run, captured)
+
+    response = client.get(
+        f"/api/alert-investigations/{run.id}/correlation-graph?hours=6&scope=alert"
+    )
+
+    assert response.status_code == 200, response.text
+    assert (captured["hours"], captured["scope"]) == (6, "alert")
+    assert response.json()["scope"] == "alert"
+
+
+def test_an_unknown_correlation_scope_is_refused_at_the_route(monkeypatch):
+    """Not defaulted to `all`: the narrower picture is what `scope=alert` asks
+    for, and silently widening it would answer a question nobody asked."""
+    run = _run()
+    captured: dict = {}
+    client = _graph_client(monkeypatch, run, captured)
+
+    response = client.get(
+        f"/api/alert-investigations/{run.id}/correlation-graph?scope=everything"
+    )
+
+    assert response.status_code == 422
+    assert captured == {}, "the service was never reached"
+
+
+def test_the_correlation_window_is_bounded(monkeypatch):
+    """A window of any size is a different endpoint: it would read the host's
+    whole history through a path budgeted for a day of it."""
+    run = _run()
+    captured: dict = {}
+    client = _graph_client(monkeypatch, run, captured)
+
+    assert client.get(
+        f"/api/alert-investigations/{run.id}/correlation-graph?hours=100000"
+    ).status_code == 422
+    assert client.get(
+        f"/api/alert-investigations/{run.id}/correlation-graph?hours=0"
+    ).status_code == 422
+    assert captured == {}

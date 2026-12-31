@@ -163,3 +163,51 @@ def test_a_group_that_absorbed_nothing_does_not_claim_it_did():
     assert out is not None
     folded_line = next(r for r in out["also"] if "folded" in r)
     assert "standing for" not in folded_line
+
+
+def test_a_selection_budget_counts_as_a_bounded_read():
+    """Two budgets leave alerts out and a reader cannot act on the difference.
+
+    `alerts_dropped` is what the store dropped from the ids it was handed;
+    `not_read` is what the caller's own selection never handed over. The
+    correlation graph's neighbour budget lives in the second, and while only
+    the first was read a graph that had skipped 47 of 57 neighbours explained
+    nothing at all.
+    """
+    graph = _graph(20, read=11, sources=[
+        {"source": "windows_eventchannel", "alerts": 11, "mapped": True}])
+    graph["coverage"]["not_read"] = 47
+    summary = summarise(graph=graph, members=58)
+    assert summary is not None
+    assert any("47 further alerts were not read" in n for n in summary["also"])
+
+
+def test_both_budgets_are_added_rather_than_one_hiding_the_other():
+    graph = _graph(20, read=11, dropped=3, sources=[
+        {"source": "windows_eventchannel", "alerts": 11, "mapped": True}])
+    graph["coverage"]["not_read"] = 47
+    summary = summarise(graph=graph, members=61)
+    assert summary is not None
+    assert any("50 further alerts were not read" in n for n in summary["also"])
+
+
+def test_the_subject_names_what_the_alerts_were_gathered_by():
+    """The same three explanations hold for a case and for one alert's
+    correlation window, and the sentence has to say which it is: a reader told
+    "almost nothing in this case could be examined" on an alert page would go
+    looking for a case."""
+    graph = _graph(2, read=300, sources=[
+        {"source": "appsec-agent", "alerts": 300, "mapped": False}])
+    case = summarise(graph=graph, members=1889)
+    window = summarise(graph=graph, members=1889, subject="window")
+    assert case is not None and window is not None
+    assert "in this case could be examined" in case["headline"]
+    assert "in this window could be examined" in window["headline"]
+
+
+def test_the_repetition_sentence_takes_the_subject_too():
+    graph = _graph(10, read=80, sources=[
+        {"source": "windows_eventchannel", "alerts": 80, "mapped": True}])
+    out = summarise(graph=graph, members=500, subject="window")
+    assert out is not None
+    assert "of this window's 500 alerts" in out["headline"]

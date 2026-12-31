@@ -31,6 +31,7 @@ including anything whose basis is unrecognised, stays a claim.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field as dc_field
 from datetime import datetime
 from typing import Any, Iterable
@@ -163,6 +164,7 @@ def assemble(evidence: Iterable[AlertEvidence]) -> dict[str, Any]:
                 if v not in (None, "") and k not in found.attrs:
                     found.attrs[k] = v
 
+    escaped = _merge_escaped_duplicates(nodes, edges)
     _merge_same_binary(nodes, edges)
     _collapse_refined_techniques(nodes, edges)
     _flag_reused_infrastructure(nodes, edges)
@@ -171,6 +173,7 @@ def assemble(evidence: Iterable[AlertEvidence]) -> dict[str, Any]:
 
     payload = _render_payload(nodes, edges)
     payload["collapsed"] = collapsed
+    payload["merged_escaping"] = len(escaped)
     payload["sources"] = _source_report(list(evidence_seen))
     if not payload["nodes"]:
         payload["note"] = _why_empty(payload["sources"])
@@ -229,6 +232,77 @@ def _canonical_for(nodes: dict[str, AssembledNode]) -> dict[str, str]:
             # The node keeps the better basis it already had, and records that
             # the unification itself was inferred.
             winner.attrs["merged_without_pid"] = True
+    return redirect
+
+
+#: A backslash Wazuh stored doubled. Undone only to *compare* two keys, never
+#: to rewrite one: an unconditional unescape is the thirteenth delimiter bug
+#: this codebase has recorded, and this pass exists to avoid being the
+#: fourteenth.
+_DOUBLED = re.compile(r"\\\\")
+
+
+def _unescaped(merge_key: str) -> str:
+    return _DOUBLED.sub("\\\\", merge_key)
+
+
+def _merge_escaped_duplicates(
+    nodes: dict[str, AssembledNode],
+    edges: dict[tuple[str, str, str], AssembledEdge],
+) -> dict[str, str]:
+    """One file written twice, once with Wazuh's doubled backslashes.
+
+    Wazuh stores most Windows values with every backslash doubled, but not
+    all — an alert forwarded by another path carries single ones — and
+    `norm_path` lowercases and flips slashes without unescaping. So the same
+    file arrives as two merge keys:
+
+        file:exp-3xyzck3:c:\\\\users\\\\…\\\\action1_agent (1).msi:zone.identifier
+        file:exp-3xyzck3:c:\\users\\…\\action1_agent (1).msi:zone.identifier
+
+    and is drawn as two nodes with the edges split between them. Measured
+    2026-12-31: 872 entities exist in both spellings across 1,631 of 28,588
+    runs (5.7%), and 49% of all stored edges reference a doubled key.
+
+    **The collapse fires only when both spellings are present as nodes.**
+    That is what makes it safe without a per-event doubling check: a UNC path
+    (`\\\\server\\share`) legitimately begins with two backslashes, and
+    rewriting it would invent a host — but nothing merges unless some other
+    node already holds the unescaped spelling, which for a real UNC path
+    would be a single leading backslash and is not a path any sensor emits.
+
+    Runs before `_merge_same_binary`, so that pass sees one node per file and
+    its `(host, path)` grouping is not split down the middle. Returns the
+    redirect so a caller can say what was folded.
+    """
+    groups: dict[str, list[AssembledNode]] = {}
+    for node in nodes.values():
+        groups.setdefault(f"{node.kind}\u0000{_unescaped(node.merge_key)}", []).append(node)
+
+    redirect: dict[str, str] = {}
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        # The already-unescaped spelling survives, so the key a reader sees is
+        # the path as Windows wrote it. Failing that, the most-witnessed.
+        winner = max(
+            group,
+            key=lambda n: (0 if _DOUBLED.search(n.merge_key) else 1, len(n.witnesses)),
+        )
+        for node in group:
+            if node.merge_key == winner.merge_key:
+                continue
+            redirect[node.merge_key] = winner.merge_key
+            winner.absorbed.append(node.merge_key)
+            winner.witnesses.extend(node.witnesses)
+            winner.basis = _better(winner.basis, node.basis)
+            for key, value in node.attrs.items():
+                if value not in (None, "") and key not in winner.attrs:
+                    winner.attrs[key] = value
+            # Not an inference: these are the same string, stored two ways.
+            # No `merged_without_pid` marker, which would understate it.
+            winner.attrs["merged_escaping"] = True
+    _apply_redirect(nodes, edges, redirect)
     return redirect
 
 

@@ -1010,3 +1010,85 @@ def test_a_lone_sub_technique_is_untouched():
     t = _techniques(_assembled(["T1218.011"], []))
     assert set(t) == {"T1218.011"}
     assert "absorbed_parent" not in t["T1218.011"]
+
+
+# --- one file, two spellings of the same backslash --------------------------
+
+
+def _raw_evidence(entities, edges=(), *, run_id="r1", rule="100210", at=NOW, level=12):
+    """Evidence built from entity rows directly, which is how the stored
+    graph reaches the assembler — `graph_for_runs` rebuilds exactly this."""
+    from app.services.alert_graph_extraction_service import Edge, Entity, Extracted
+
+    found = Extracted()
+    found.entities.extend(
+        Entity(kind=k, merge_key=mk, label=lb, basis=b, attrs=dict(a))
+        for k, mk, lb, b, a in entities
+    )
+    found.edges.extend(
+        Edge(kind=k, source=s, target=t, basis=b, attrs={}) for k, s, t, b in edges
+    )
+    return AlertEvidence(
+        run_id=run_id, rule_id=rule, detection="d", event_time=at,
+        source_severity=level, extracted=found,
+    )
+
+
+DOUBLED = r"file:exp-3xyzck3:c:\\users\\cciornei\\downloads\\action1_agent (1).msi"
+SINGLE = r"file:exp-3xyzck3:c:\users\cciornei\downloads\action1_agent (1).msi"
+
+
+def test_one_file_stored_two_ways_is_one_node():
+    """**Measured on the live estate 2026-12-31.** Wazuh doubles backslashes
+    in most Windows values but not all, and `norm_path` lowercases and flips
+    slashes without unescaping — so 872 entities existed in both spellings
+    across 1,631 of 28,588 runs, each drawn as two nodes with its edges split
+    between them.
+    """
+    graph = assemble([
+        _raw_evidence(
+            [
+                ("process", "process:guid:abc", "msiexec.exe", OBSERVED, {"host": "h"}),
+                ("file", DOUBLED, "action1_agent (1).msi", OBSERVED, {"host": "h"}),
+                ("file", SINGLE, "action1_agent (1).msi", OBSERVED, {"host": "h"}),
+            ],
+            [("wrote_file", "process:guid:abc", DOUBLED, OBSERVED),
+             ("opened_file", "process:guid:abc", SINGLE, OBSERVED)],
+        )
+    ])
+    files = [n for n in graph["nodes"] if n["kind"] == "file"]
+    assert len(files) == 1, [n["id"] for n in files]
+    # The unescaped spelling survives, so the id a reader sees is the path as
+    # Windows wrote it.
+    assert files[0]["id"] == SINGLE
+    assert DOUBLED in files[0]["absorbed"]
+    assert files[0]["attrs"]["merged_escaping"] is True
+    assert graph["merged_escaping"] == 1
+    # Both edges land on the surviving node rather than one each.
+    assert {e["target"] for e in graph["edges"]} == {SINGLE}
+
+
+def test_a_unc_path_is_not_unescaped_into_a_different_file():
+    """**The safety property.** `\\\\server\\share` legitimately begins with two
+    backslashes; unescaping it would invent a path. Nothing merges unless the
+    unescaped spelling is itself present as a node, and for a real UNC path it
+    never is. This is the fourteenth delimiter bug's shape, refused."""
+    unc = r"file:h:\\fileserver\payroll\run.exe"
+    graph = assemble([
+        _raw_evidence([
+            ("file", unc, "run.exe", OBSERVED, {"host": "h"}),
+            ("file", r"file:h:c:\temp\other.exe", "other.exe", OBSERVED, {"host": "h"}),
+        ])
+    ])
+    assert {n["id"] for n in graph["nodes"]} == {unc, r"file:h:c:\temp\other.exe"}
+    assert graph["merged_escaping"] == 0
+
+
+def test_a_graph_with_nothing_to_unescape_says_so():
+    """The control: the counter is 0, not absent, so a reader can tell
+    'nothing was folded' from 'the pass did not run'."""
+    graph = assemble([
+        _raw_evidence([("file", SINGLE, "action1_agent (1).msi", OBSERVED, {"host": "h"})])
+    ])
+    assert graph["merged_escaping"] == 0
+    assert len([n for n in graph["nodes"] if n["kind"] == "file"]) == 1

@@ -34,16 +34,30 @@ def summarise(
     graph: dict[str, Any],
     members: int,
     distinct_rules: int | None = None,
+    subject: str = "case",
 ) -> dict[str, Any] | None:
     """A sentence about why the drawing is this size, or None when obvious.
 
     Returns None when the graph is proportionate to its case — the common
     answer, which must stay quiet so the explanations that matter are read.
+
+    `subject` names what the alerts were gathered by, because the same three
+    explanations hold for a case and for one alert's correlation window and the
+    sentence has to say which it is. A reader told "almost nothing in this case
+    could be examined" on an alert page would go looking for a case.
     """
     nodes = len(graph.get("nodes") or [])
     coverage = graph.get("coverage") or {}
     read = int(coverage.get("alerts_read") or members or 0)
-    dropped = int(coverage.get("alerts_dropped") or 0)
+    # Both budgets, summed, because both leave alerts out of the drawing and a
+    # reader cannot act on the difference. `alerts_dropped` is what the store
+    # dropped from the ids it was handed; `not_read` is what the caller's own
+    # selection never handed over — the correlation graph's neighbour budget
+    # lives there, and reporting only the first left a graph that had skipped
+    # 47 of 57 neighbours explaining nothing at all.
+    dropped = int(coverage.get("alerts_dropped") or 0) + int(
+        coverage.get("not_read") or 0
+    )
     sources = (graph.get("sources") or {}).get("by_source") or []
     unmapped = [s for s in sources if not s.get("mapped")]
     unmapped_alerts = sum(int(s.get("alerts") or 0) for s in unmapped)
@@ -61,7 +75,7 @@ def summarise(
         headline = (
             f"{unmapped_alerts} of the {read} alerts read came from {names}, "
             "which this platform has no field map for — so almost nothing in "
-            "this case could be examined. The few nodes below are not a "
+            f"this {subject} could be examined. The few nodes below are not a "
             "finding that little happened."
         )
     elif unmapped_alerts:
@@ -85,7 +99,7 @@ def summarise(
         # read — a node count from one population stated against another, which
         # is the wrong-source mistake this project keeps paying for.
         counted = (
-            f"{read} of this case's {members} alerts{rule_note} were read, and "
+            f"{read} of this {subject}'s {members} alerts{rule_note} were read, and "
             f"they describe {nodes} distinct things"
             if read < members
             else f"{members} alerts{rule_note} describe {nodes} distinct things"

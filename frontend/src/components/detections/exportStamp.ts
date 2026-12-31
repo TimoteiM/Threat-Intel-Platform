@@ -14,7 +14,12 @@
  */
 
 export interface StampFacts {
-  caseNumber?: number | string | null;
+  /** What the picture is of, already written out: "Case #61", "EXP-3XYZCK3,
+   *  31 Dec 2026". A case number alone was enough while the case graph was the
+   *  only caller; an alert's correlation graph has no case number, and
+   *  stamping "Case graph" on it would be a false label on a file that leaves
+   *  the product. */
+  subject?: string | null;
   attackVersion?: string | null;
   /** Technique nodes drawn whose id this ATT&CK release has retired. */
   retiredDrawn?: number | null;
@@ -34,7 +39,7 @@ export interface StampFacts {
  */
 export function stampLines(facts: StampFacts): string[] {
   const lines: string[] = [];
-  const head = facts.caseNumber != null ? `Case #${facts.caseNumber}` : "Case graph";
+  const head = facts.subject || "Entity graph";
   lines.push(
     facts.attackVersion
       ? `${head} · technique names from MITRE ATT&CK Enterprise ${facts.attackVersion}`

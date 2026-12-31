@@ -384,6 +384,17 @@ export default function AlertInvestigationDetailPage() {
                 Preview report
               </button>
             )}
+            {/* Not behind `exportList.length`: the graph is drawn from the
+                materialised entity rows, which exist for 28,588 of the 29,395
+                completed runs — including runs that produced no report at
+                all, where the picture is the only thing there is to read. */}
+            <button
+              onClick={() => router.push(`/alert-investigations/${runId}/correlation-graph`)}
+              title="What this alert touched, drawn with the alerts around it on the same host — entities as nodes, with claimed and corroborated kept apart"
+              style={{ ...secondaryButtonStyle, borderColor: "var(--accent)", color: "var(--accent)" }}
+            >
+              Correlation graph
+            </button>
             <button
               onClick={() => setSuppressOpen(true)}
               title="Stop spending collectors on this shape of alert. The run is still recorded and still counts towards correlation — only the lookups are skipped."

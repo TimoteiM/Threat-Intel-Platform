@@ -75,6 +75,11 @@ from app.services import alert_report_render_service
 from app.services.alert_report_document_service import build_report_document
 from app.services.alert_report_export_service import build_documents, investigation_ids_in
 from app.services.alert_correlation_service import case_for_run
+from app.services.alert_correlation_graph_service import (
+    DEFAULT_WINDOW_HOURS as CORRELATION_GRAPH_DEFAULT_HOURS,
+    MAX_WINDOW_HOURS as CORRELATION_GRAPH_MAX_HOURS,
+    build_correlation_graph,
+)
 from app.services.alert_field_service import (
     SEVERITY_ONLY_FIELDS,
     SUPPRESSIBLE_FIELDS,
@@ -2206,6 +2211,44 @@ async def get_suppression_candidate(
         "entity": {"host": run.entity_host, "user": run.entity_user},
         "already_suppressed": bool((run.result_json or {}).get("suppressed_by_exclusion")),
     }
+
+
+@router.get("/{run_id}/correlation-graph")
+async def get_run_correlation_graph(
+    db: DBSession,
+    run_id: str = FastAPIPath(...),
+    hours: int = Query(
+        default=CORRELATION_GRAPH_DEFAULT_HOURS,
+        ge=1,
+        le=CORRELATION_GRAPH_MAX_HOURS,
+        description="How far either side of the alert to look for related alerts.",
+    ),
+    scope: str = Query(
+        default="all",
+        pattern="^(all|alert)$",
+        description="all: this alert and its neighbours. alert: this alert alone.",
+    ),
+    request: Request = None,  # type: ignore[assignment]
+) -> dict[str, Any]:
+    """This alert drawn as what happened: entities, not alerts.
+
+    The alert page already shows the alert; what it cannot show is the shape of
+    the thing the alert is a fragment of, because that only appears when two
+    observations collapse onto one node. This serves the entity model for this
+    run together with the alerts around it on the same host, assembled through
+    the same merge rules the case graph uses.
+
+    Read entirely from this platform's own materialised rows: no alert body is
+    parsed and the log cluster is not touched, so the page cannot fail when
+    that cluster is down and cannot return a different answer tomorrow.
+
+    Scoped to the caller's tenants like every other single-run endpoint, and
+    the neighbour selection is pinned to the run's own tenant inside the
+    service — an unpinned host-name match on a shared hostname would draw
+    another customer's alerts onto this page.
+    """
+    run = await _get_run_scoped(db, run_id, request)
+    return await build_correlation_graph(db, run, hours=hours, scope=scope)
 
 
 @router.get("/{run_id}")

@@ -787,11 +787,18 @@ export interface CaseGraphNode {
     rule_id: string | null;
     detection: string | null;
     at: string | null;
+    /** Correlation graphs only: this witness is the alert being looked at. */
+    anchor?: boolean;
   }>;
   witness_count: number;
   absorbed: string[];
   /** Alerts outside this case that touched the same entity. */
   pivot_alerts?: number;
+  /** Correlation graphs only: the alert being looked at witnessed this node.
+   *  Absent on a case graph, where every node belongs to the case equally.
+   *  `false` means only a neighbouring alert saw it — drawn, because it is
+   *  context, but never as something this alert established. */
+  anchor?: boolean;
   /** Hosts only. `state` is "unknown" when nobody has classified it, which
    *  is not the same as "not a crown jewel". */
   criticality?: { tier: string | null; state: string; reason?: string | null };
@@ -806,6 +813,10 @@ export interface CaseGraphEdge {
   attrs: Record<string, unknown>;
   /** Stroke width: how many alerts agree this relationship happened. */
   witness_count: number;
+  /** Correlation graphs only: both ends were witnessed by the alert being
+   *  looked at. An edge from a node this alert saw to one it did not is the
+   *  neighbour's statement, not a connection this alert established. */
+  anchor?: boolean;
 }
 
 /** The honest-absence convention on the wire.
@@ -820,9 +831,13 @@ export interface AbsentValue {
   raw?: string | null;
 }
 
-export interface CaseGraph {
-  case_key: string;
-  case_number: number | null;
+/** Everything a drawn entity graph carries, whatever gathered its alerts.
+ *
+ *  Split out of `CaseGraph` when the alert page grew a correlation graph of
+ *  its own. One shape rather than two: a second copy of these fields would be
+ *  a second renderer, and the two would disagree about what a claim is — which
+ *  is the one distinction neither may get wrong. */
+export interface EntityGraphData {
   nodes: CaseGraphNode[];
   edges: CaseGraphEdge[];
   counts: Record<string, number>;
@@ -852,17 +867,50 @@ export interface CaseGraph {
     members: number;
     observations?: number;
   }>;
-  coverage?: { alerts_read: number; alerts_dropped: number; note: string | null };
-  duplicate_keys?: {
-    also_known_as: Array<{ case_number: number | null; case_key: string; resolution: string | null }>;
-    matched_on: string;
-    note: string;
+  coverage?: {
+    alerts_read: number;
+    alerts_dropped: number;
+    note: string | null;
+    /** The correlation graph's own neighbour budget: alerts in the window that
+     *  its selection never handed to the store. A separate number from
+     *  `alerts_dropped`, which is what the store dropped from what it was
+     *  given — both leave alerts out of the drawing. */
+    not_read?: number;
+    same_host_considered?: number;
+    window_hours?: number;
+    selected_by?: string;
+    scope_note?: string | null;
+  };
+  /** Why the drawing is the size it is, or null when that is obvious.
+   *
+   *  The backend has computed this since the case graph shipped and nothing
+   *  rendered it, so a two-node graph drawn from 1,889 unreadable alerts read
+   *  as broken for the whole of that time. A correct graph that reads as a
+   *  broken one is a defect in the graph. */
+  draw_summary?: {
+    nodes: number;
+    alerts_in_case: number;
+    alerts_read: number;
+    headline: string | null;
+    also: string[];
+    severity: "primary" | "note";
   } | null;
   /** What is known about each indicator node, keyed by its label. Joined
    *  from `ip_lookups` and `investigations`; 63.9% of reputation lookups are
    *  over 30 days old, so every entry carries its own age. */
   enrichment?: Record<string, Record<string, unknown>>;
   over_cap?: boolean;
+  note?: string;
+}
+
+export interface CaseGraph extends EntityGraphData {
+  case_key: string;
+  case_number: number | null;
+  duplicate_keys?: {
+    also_known_as: Array<{ case_number: number | null; case_key: string; resolution: string | null }>;
+    matched_on: string;
+    note: string;
+  } | null;
   /** Why this key does not re-derive, measured rather than guessed. The note
    *  that used to stand here named the window or a re-grouping in every case;
    *  across the 61 live keys that do not derive, 60 of them cannot be helped by
@@ -908,7 +956,6 @@ export interface CaseGraph {
     narrative_markdown: string | null;
     attribution: string;
   }>;
-  note?: string;
   continues?: { case_key: string; case_number: number | null } | null;
 }
 
@@ -919,6 +966,67 @@ export function getCaseGraph(caseKey: string, hours?: number) {
   const query = hours ? `?hours=${hours}` : "";
   return request<CaseGraph>(
     `/detections/case/${encodeURIComponent(caseKey)}/graph${query}`,
+  );
+}
+
+/** `all` draws this alert with its neighbours on the same host; `alert` draws
+ *  what this alert alone establishes. */
+export type CorrelationScope = "all" | "alert";
+
+/** One alert's correlation graph.
+ *
+ *  The same entity model as the case graph, gathered by host and time window
+ *  instead of by case membership — so an alert that belongs to no case still
+ *  has a picture, and every node says whether this alert witnessed it or only
+ *  a neighbour did. */
+export interface CorrelationGraph extends EntityGraphData {
+  anchor: {
+    run_id: string;
+    host: string | null;
+    account: string | null;
+    detection: string | null;
+    rule_id: string | null;
+    at: string | null;
+    severity: number | null;
+    verdict: string | null;
+  };
+  scope: CorrelationScope;
+  window_hours: number;
+  /** The alerts around this one, most severe first. `read: false` marks one
+   *  the neighbour budget left out. */
+  related: Array<{
+    run_id: string;
+    rule_id: string | null;
+    detection: string | null;
+    at: string | null;
+    severity: number | null;
+    verdict: string | null;
+    read: boolean;
+  }>;
+  /** How many retrieved SIEM events the extractor folded in, and whether the
+   *  window they came from was anchored on a clock that agreed. `null` means
+   *  the collector never ran — not that it found nothing. */
+  investigation: {
+    events_read: number | null;
+    truncated: boolean;
+    status: string | null;
+    window_start: string | null;
+    window_end: string | null;
+    host_clock_skewed: boolean | null;
+    host_clock_skew_seconds: number | null;
+  };
+}
+
+export function getRunCorrelationGraph(
+  runId: string,
+  options?: { hours?: number; scope?: CorrelationScope },
+) {
+  const query = new URLSearchParams();
+  if (options?.hours) query.set("hours", String(options.hours));
+  if (options?.scope) query.set("scope", options.scope);
+  const suffix = query.toString() ? `?${query}` : "";
+  return request<CorrelationGraph>(
+    `/alert-investigations/${encodeURIComponent(runId)}/correlation-graph${suffix}`,
   );
 }
 
