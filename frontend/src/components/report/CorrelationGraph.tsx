@@ -119,6 +119,9 @@ export default function CorrelationGraph({ runId }: { runId: string }) {
           banners={correlationBanners(data)}
           controls={controls}
           footer={<RelatedAlerts data={data} />}
+          // One alert's graph is one host by construction, so a band around
+          // nearly every node is a box that says nothing.
+          bands={false}
         />
       ) : (
         <div style={{ display: "grid", gap: 10 }}>
@@ -163,7 +166,7 @@ function Header({ data }: { data: CorrelationGraphData }) {
         "Drawn dashed, and never counted as a finding.",
     },
     {
-      label: "alerts read",
+      label: "stored alerts read",
       value:
         coverage?.not_read
           ? `${coverage.alerts_read} of ${(coverage.same_host_considered ?? 0) + 1}`
@@ -171,14 +174,24 @@ function Header({ data }: { data: CorrelationGraphData }) {
       title: "Alerts on this host inside the window that went into the drawing.",
     },
   ];
+  // Counted apart from the alerts, because they are different evidence: an
+  // alert is what fired, a retrieved event is what this platform went and
+  // fetched around it.
   if (investigation?.events_read != null) {
     chips.push({
-      label: "events folded in",
-      value: `${investigation.events_read}${investigation.truncated ? "+" : ""}`,
+      label: "events from the investigation",
+      value: `+${investigation.events_read}${investigation.truncated ? "+" : ""}`,
       title:
         "Retrieved SIEM events the extractor read into this graph alongside the " +
         "alert itself. A trailing + means the retrieval hit its cap, so the " +
-        "number is a floor.",
+        "number is a floor, not the window's total.",
+    });
+  }
+  if (anchor.severity != null) {
+    chips.push({
+      label: "alert severity",
+      value: `${anchor.severity}/100`,
+      title: "As the alert's own source states it, normalised to 0-100.",
     });
   }
 

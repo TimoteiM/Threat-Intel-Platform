@@ -23,6 +23,7 @@ from app.services.alert_graph_extraction_service import (
     PARSED,
     account_shape_problem,
     extract,
+    fields_of_log_event,
     host_key,
     read_fields,
     status_for,
@@ -1092,3 +1093,106 @@ def test_a_graph_with_nothing_to_unescape_says_so():
     ])
     assert graph["merged_escaping"] == 0
     assert len([n for n in graph["nodes"] if n["kind"] == "file"]) == 1
+
+
+# --- where a node came from: the alert, or what we went and fetched ----------
+
+
+def _event(**fields: str) -> dict[str, object]:
+    return {"fields": [{"name": k, "value": v} for k, v in fields.items()]}
+
+
+def test_a_node_only_the_retrieved_events_named_says_so():
+    """The alert is what fired; the retrieved events are what this platform
+    went and fetched around it. They are not the same evidence, and a reader
+    who cannot tell them apart reads our own search as the detection."""
+    out = extract(
+        "agent.name: EXP-3XYZCK3\ndata.win.eventdata.image: C:\\\\Windows\\\\brave.exe\n",
+        log_events=[_event(**{
+            "agent.name": "EXP-3XYZCK3",
+            "data.win.eventdata.image": "C:\\\\Windows\\\\System32\\\\svchost.exe",
+        })],
+    )
+    by_label = {e.label: e for e in out.entities}
+    svchost = next(e for k, e in by_label.items() if "svchost" in k.lower())
+    assert svchost.attrs.get("from_investigation") is True
+
+
+def test_a_node_the_alert_named_keeps_the_alerts_provenance():
+    """First seen, not only seen. A process in both the alert and its log
+    context was named by the alert, and marking it as ours would hand the
+    detection's own finding to our retrieval."""
+    out = extract(
+        "agent.name: EXP-3XYZCK3\ndata.win.eventdata.image: C:\\\\Windows\\\\brave.exe\n",
+        log_events=[_event(**{
+            "agent.name": "EXP-3XYZCK3",
+            "data.win.eventdata.image": "C:\\\\Windows\\\\brave.exe",
+        })],
+    )
+    brave = next(e for e in out.entities if "brave" in e.label.lower())
+    assert "from_investigation" not in brave.attrs
+
+
+def test_with_no_retrieved_events_nothing_is_attributed_to_the_investigation():
+    """The control. Every node here came from the alert, so the caption must
+    be absent rather than present-and-false."""
+    out = extract(
+        "agent.name: EXP-3XYZCK3\ndata.win.eventdata.image: C:\\\\Windows\\\\brave.exe\n"
+    )
+    assert out.entities
+    assert all("from_investigation" not in e.attrs for e in out.entities)
+
+
+# --- ATT&CK ids on the retrieved events --------------------------------------
+
+
+def test_the_flat_rule_shape_the_collector_writes_is_read():
+    """Two writers, two shapes, and the reader knew only one.
+
+    `fields_of_log_event` read a nested `rule.mitre.id` — the shape OpenSearch
+    returns — while the collector that writes these rows flattens the rule to
+    `mitre_id`. The nested branch never matched a stored event, so every
+    alert's graph drew exactly one technique however many events it read.
+    """
+    out = fields_of_log_event({"rule": {"id": "92052", "mitre_id": ["T1059.001"]}})
+    assert out["rule.mitre.id"] == ["T1059.001"]
+
+
+def test_the_nested_rule_shape_still_works():
+    """The control: the shape that was already read must keep being read."""
+    out = fields_of_log_event({"rule": {"mitre": {"id": ["T1105"]}}})
+    assert out["rule.mitre.id"] == ["T1105"]
+
+
+def test_a_rule_with_no_technique_claims_none():
+    """Absence stays absence: a rule that names no technique must not acquire
+    one from the alert it was retrieved beside."""
+    assert "rule.mitre.id" not in fields_of_log_event({"rule": {"id": "5710"}})
+
+
+def test_a_technique_named_only_by_a_retrieved_event_becomes_a_node():
+    """The seam, end to end: the collector's shape through to a drawn node."""
+    out = extract(
+        "agent.name: EXP-3XYZCK3\n",
+        log_events=[{
+            "fields": [{"name": "agent.name", "value": "EXP-3XYZCK3"}],
+            "rule": {"id": "92052", "mitre_id": ["T1059.001"]},
+        }],
+    )
+    techniques = [e for e in out.entities if e.kind == "technique"]
+    assert [t.label for t in techniques] == ["T1059.001"]
+    # And it is the investigation's finding, not the alert's.
+    assert techniques[0].attrs.get("from_investigation") is True
+
+
+def test_a_malformed_id_on_a_retrieved_event_is_still_refused():
+    """The validation chokepoint applies whichever field the id arrived in:
+    two runs once drew a node labelled `{0=T1489}`."""
+    out = extract(
+        "agent.name: EXP-3XYZCK3\n",
+        log_events=[{
+            "fields": [{"name": "agent.name", "value": "EXP-3XYZCK3"}],
+            "rule": {"id": "1", "mitre_id": ["not-a-technique"]},
+        }],
+    )
+    assert [e for e in out.entities if e.kind == "technique"] == []

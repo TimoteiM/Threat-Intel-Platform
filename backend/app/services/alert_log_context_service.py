@@ -461,6 +461,18 @@ def normalise_hit(hit: dict[str, Any], *, device: Device, principal: Principal) 
             "description": _get(source, "rule.description"),
             "groups": _get(source, "rule.groups"),
             "mitre_technique": _get(source, "rule.mitre.technique"),
+            # The id as well as the name, because the graph is keyed by id and
+            # the name alone cannot make a node.
+            #
+            # Keeping only the name meant every alert's graph drew exactly one
+            # technique — the one its own rule claimed — while the hundreds of
+            # events retrieved around it contributed none, so the picture said
+            # the investigation had found no technique anywhere. Measured
+            # 2026-12-31: 0 of the 300 most recent log-context rows carry an
+            # id, against 130,750,624 documents in the index that have one.
+            # The extractor has always read `rule.mitre.id` and validated it
+            # through `_technique_ids`; it was never given any.
+            "mitre_id": _get(source, "rule.mitre.id"),
         },
         "event_id": _get(source, "data.win.system.eventID"),
         "channel": _get(source, "data.win.system.channel") or _get(source, "decoder.name"),

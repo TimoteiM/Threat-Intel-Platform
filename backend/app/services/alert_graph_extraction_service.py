@@ -1220,6 +1220,22 @@ def extract(
     _populate(b, fields, risk_score=risk_score,
               confirmed_techniques=confirmed_techniques,
               model_only_techniques=model_only_techniques)
+
+    # What the alert itself named, before the retrieved events are read.
+    #
+    # Everything after this point that is *new* came from the investigation
+    # rather than from the alert, and the graph says so on the node. Without
+    # it a reader cannot tell the two apart, and they are not the same
+    # evidence: the alert is what fired, the retrieved events are what this
+    # platform went and fetched around it. On this estate that is most of the
+    # picture — `targetObject` appears 5,805 times across stored log context
+    # and 25 times across alert bodies.
+    #
+    # Recorded as "first seen here", not "only seen here": a process named by
+    # both keeps the alert's provenance, because the alert did name it.
+    from_alert = set(b.entities)
+    from_alert_edges = set(b.edges)
+
     for index, event in enumerate(log_events or ()):
         if index >= max_log_events:
             b.truncated_logs = True
@@ -1227,6 +1243,13 @@ def extract(
         _populate(b, fields_of_log_event(event), risk_score=risk_score,
                   confirmed_techniques=confirmed_techniques,
                   model_only_techniques=model_only_techniques)
+
+    for key, entity in b.entities.items():
+        if key not in from_alert:
+            entity.attrs["from_investigation"] = True
+    for key, edge in b.edges.items():
+        if key not in from_alert_edges:
+            edge.attrs["from_investigation"] = True
     source_type = source_type_of(fields)
     severity, severity_raw = normalise(fields)
     return Extracted(
@@ -1272,9 +1295,21 @@ def fields_of_log_event(event: dict[str, Any]) -> dict[str, Any]:
         out.setdefault("decoder.name", decoder)
     rule = event.get("rule")
     if isinstance(rule, dict):
+        # Two shapes, because two writers.
+        #
+        # This read `rule.mitre.id` out of a nested `mitre` dict — the shape
+        # OpenSearch returns — while the collector that actually writes these
+        # rows flattens the rule to `{id, level, description, groups,
+        # mitre_technique}`. So the nested branch has never matched a stored
+        # event, and the flat one had no id in it to match: 0 of the 300 most
+        # recent log-context rows carry an ATT&CK id. A reader written for a
+        # shape nothing writes fails silently and for ever, which is why both
+        # are read here rather than one being assumed.
         mitre = rule.get("mitre")
         if isinstance(mitre, dict) and mitre.get("id"):
             out.setdefault("rule.mitre.id", mitre["id"])
+        elif rule.get("mitre_id"):
+            out.setdefault("rule.mitre.id", rule["mitre_id"])
         if rule.get("level") is not None:
             out.setdefault("rule.level", rule["level"])
     return out

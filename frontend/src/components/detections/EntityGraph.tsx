@@ -34,8 +34,23 @@ import {
   type Measure,
   approximateMeasurer,
   canvasMeasurer,
+  captionLines,
   fitToWidth,
+  wrapToWidth,
 } from "./nodeLabel";
+import {
+  CANVAS,
+  FAMILIES,
+  KINDS,
+  type Family,
+  accentOf,
+  edgeVerb,
+  BASIS_WORDS,
+  kindLook,
+  pluralise,
+  severityState,
+  SEVERITY_COLOURS,
+} from "./graphLook";
 import { stampPng } from "./exportStamp";
 import { planTimeline, type TimelinePlan } from "./timeline";
 import { IndicatorPanel } from "./IndicatorPanel";
@@ -58,102 +73,273 @@ type Mode = "narrative" | "topology" | "timeline";
  *  the controls altogether. */
 const ZOOM_STEP = 1.2;
 
-/* Tactics used to be two hand-written lists here: twelve in kill-chain order,
- * and 38 technique prefixes mapping into them. Both were written against a
- * pre-19 ATT&CK and neither could say it had gone stale — 19 split Defense
- * Evasion into Stealth and Defense Impairment, so three mappings pointed at a
- * tactic that no longer exists and 6,290 technique nodes in this estate,
- * 18.6% of all of them, resolved to a tactic with no entry at all. They would
- * have been coloured as unplaced.
+/* Nodes are no longer tinted by ATT&CK tactic, and the tactic lists this file
+ * used to carry are gone with it.
  *
- * Both now arrive with the graph: `attrs.tactic` on each technique node and
- * `attack.tactic_order` for the ordering, from the bundled catalogue of all
- * 858. The copies existed because the catalogue was backend-only, so sending
- * it is the fix rather than deleting them — a copy nobody can reach gets
- * rewritten. */
+ * Colour had three jobs here: entity type in Topology, tactic in Narrative,
+ * and severity on every border in both. Three meanings on one channel is no
+ * meaning at all, and the tactic tint was the one with the least to say — a
+ * node's tactic is already written on the technique card it hangs off, and
+ * walking it back along the edges to tint a process was an inference the
+ * drawing never declared.
+ *
+ * Tactic still arrives with the graph (`attrs.tactic` per technique node,
+ * `attack.tactic_order` for the ordering, from the pinned catalogue of all
+ * 858) and `TechniquePanel` shows it. Nothing here reads it. */
 
-/** One glyph per node type, plus the caption that sits under the label. A
- *  colour alone cannot be read by everyone, so the shape and the word carry
- *  the type and colour is never the only channel. */
-const KIND: Record<string, { glyph: string; caption: string; shape: string; color: string }> = {
-  host: { glyph: "▣", caption: "host", shape: "round-rectangle", color: "#4C6EF5" },
-  account: { glyph: "◉", caption: "account", shape: "ellipse", color: "#9775FA" },
-  process: { glyph: "▶", caption: "process", shape: "round-rectangle", color: "#12B886" },
-  file: { glyph: "▤", caption: "file", shape: "round-rectangle", color: "#15AABF" },
-  registry_value: { glyph: "◈", caption: "registry", shape: "diamond", color: "#E8590C" },
-  service: { glyph: "⚙", caption: "service", shape: "hexagon", color: "#F08C00" },
-  security_control: { glyph: "⛉", caption: "control", shape: "hexagon", color: "#2B8A3E" },
-  domain: { glyph: "◍", caption: "domain", shape: "ellipse", color: "#D6336C" },
-  ip: { glyph: "◆", caption: "address", shape: "diamond", color: "#C2255C" },
-  url: { glyph: "⇢", caption: "url", shape: "round-rectangle", color: "#AE3EC9" },
-  technique: { glyph: "✶", caption: "technique", shape: "star", color: "#868E96" },
-  // An identifier that failed its type's shape check. Drawn, not dropped:
-  // dropping hides the parser bug that produced it, which is how this class
-  // keeps recurring.
-  unparsed: { glyph: "?", caption: "unparsed", shape: "octagon", color: "#7048E8" },
-};
-
-/** The risk arc, from the severity the alert's own source states.
+/** The node card, and what the caption says out loud.
  *
- *  Four states, not three. "Unrated" is its own colour because 892 of 15,255
- *  alerts come from a source that states no severity, and 7,260 of them
- *  previously read 0 on a field whose smallest real value is 5 — so nearly
- *  half the estate was rendering as "least severe" when it had simply never
- *  been scored. That is a fact about our coverage, not about those alerts.
+ * Three lines at most on an ordinary card (132x44 at font-size 10, line-height
+ * 1.35), and a named technique gets a taller one so ATT&CK's own name fits:
+ * "T1027.006" says nothing to anyone who has not memorised the catalogue, and
+ * "Obfuscated Files or Information: HTML Smuggling" is the whole point of
+ * drawing the node.
  *
- *  The thresholds here are placeholders on a normalised 0-100 scale and are
- *  deliberately coarse thirds. No severity bands have been agreed: the
- *  distribution of the old score was about twenty reachable values with four
- *  carrying a third of everything, so a band edge near one of them moved
- *  1,244 alerts on a one-point change. */
-const UNRATED_ARC = "#7048E8";
-
-function riskColour(severity: number | null | undefined, rated: boolean): string {
-  if (!rated || severity == null) return UNRATED_ARC;
-  if (severity >= 75) return "#E03131";
-  if (severity >= 50) return "#F76707";
-  return "#F59F00";
-}
-
-/**
- * Three lines at most, because the node box is 104x44 at font-size 10 with
- * line-height 1.25 — so 12.5px a line, and a fourth overflows. A technique
- * wants all three: the id, ATT&CK's name for it, and the kind caption.
+ * The caption is where every state is written in words as well as drawn:
+ * `claim`, `flagged`, `investigation`, `related`, `retired`. Colour and line
+ * style are not readable by everyone, and the PNG export may be read in
+ * monochrome — so neither is ever the only channel.
  *
- * The name line is fitted on *measured* width, not sliced at a character
- * count: ATT&CK's leaf names run to a median of 30 characters against a line
- * that holds about 96px, and in a proportional font eighteen W's and
- * "Disable or Modif…" are nothing like the same width. See `nodeLabel.ts`.
- *
- * `retired` replaces the caption rather than being appended anywhere, so it
- * costs no width and no height and cannot steal the name's line. It is a
- * word, not only a dashed border, because colour and line style are not
- * readable by everyone and the PNG export may be looked at in monochrome —
- * the same reason `KIND` carries a glyph and a caption and not just a colour.
+ * Caption parts never get an ellipsis. Each one is a whole meaning, and
+ * "cla…" would turn the distinction this graph exists to protect into noise;
+ * they wrap onto another line instead. Only the name line is truncated, and on
+ * measured width rather than a character count — in a proportional font
+ * eighteen W's and "Disable or Modif…" are nothing like the same width.
  */
-export function labelOf(node: CaseGraphNode, measure: Measure): string {
-  const caption = KIND[node.kind]?.caption || node.kind;
-  const glyph = KIND[node.kind]?.glyph || "•";
-  const head = `${glyph} ${node.label}`;
-  if (node.kind !== "technique") return `${head}\n${caption}`;
+export const NODE_WIDTH = 132;
+export const NODE_HEIGHT = 44;
+export const TECHNIQUE_NAME_MAX_PX = 164;
+export const SMALL_TAG_MAX_PX = 94;
 
-  const attrs = (node.attrs || {}) as Record<string, unknown>;
-  const name = String(attrs.short_name || "");
-  const retired = attrs.retired === true;
-  const foot = retired ? `retired ${caption}` : caption;
-  // A technique that absorbed its own parent stands for two ATT&CK ids. Two
-  // otherwise identical cases can now draw different node counts — because
-  // their provenance differs, which is the point — and that is only readable
-  // if the surviving node says so. The count goes on the id line, which has
-  // room; the caption line is already carrying "retired" on some nodes and
-  // cannot take a second word at 96px.
-  const folded = typeof attrs.absorbed_parent === "string" ? attrs.absorbed_parent : null;
-  const headLine = folded ? `${head} +1` : head;
-  // No name to show means the id is not ATT&CK's: the id stands alone rather
-  // than borrowing a name from anywhere, and the panel carries the absence.
-  if (!name) return `${headLine}\n${foot}`;
-  return `${headLine}\n${fitToWidth(name, LABEL_MAX_PX, measure)}\n${foot}`;
+/** Whether the alert being looked at witnessed this node.
+ *
+ *  Undefined on a case graph, where every alert belongs to the set equally. */
+const seenByAnchor = (node: CaseGraphNode): boolean => node.anchor !== false;
+
+/** Where a node this alert did not name came from, in one word.
+ *
+ *  `investigation` is this platform's own retrieval around the alert;
+ *  `related` is a different alert on the same host. They are different
+ *  evidence and a reader who cannot tell them apart reads our own search as
+ *  the detection. */
+export function originWord(node: CaseGraphNode): "related" | "investigation" | null {
+  if (!seenByAnchor(node)) return "related";
+  if (node.attrs?.from_investigation === true) return "investigation";
+  return null;
 }
+
+export function labelOf(node: CaseGraphNode, measure: Measure): string {
+  const look = kindLook(node.kind);
+  const attrs = (node.attrs || {}) as Record<string, unknown>;
+  const notes = [
+    attrs.flagged ? "flagged" : "",
+    originWord(node) ?? "",
+    node.status === "claimed" ? "claim" : "",
+  ].filter(Boolean) as string[];
+
+  if (node.kind === "technique") {
+    const id = node.label;
+    // A technique that absorbed its own parent stands for two ATT&CK ids. Two
+    // otherwise identical graphs can draw different node counts — because
+    // their provenance differs, which is the point — and that is only readable
+    // if the surviving node says so.
+    const folded = typeof attrs.absorbed_parent === "string" ? " +1" : "";
+    // No name means the id is not ATT&CK's: it stands alone rather than
+    // borrowing a name from anywhere, and the panel carries the absence.
+    const named = typeof attrs.short_name === "string" && attrs.short_name !== "";
+    const name = named
+      ? wrapToWidth(String(attrs.short_name), TECHNIQUE_NAME_MAX_PX, 2, measure)
+      : [];
+    const caption = captionLines(
+      [attrs.retired === true ? "retired technique" : "technique", ...notes],
+      named ? TECHNIQUE_NAME_MAX_PX : SMALL_TAG_MAX_PX,
+      measure,
+    );
+    return [`${look.glyph} ${id}${folded}`, ...name, ...caption].join("\n");
+  }
+
+  const kind = attrs.group ? pluralise(look.caption) : look.caption;
+  return [
+    `${look.glyph}  ${fitToWidth(node.label, LABEL_MAX_PX - 16, measure)}`,
+    ...captionLines([kind, ...notes], LABEL_MAX_PX, measure),
+  ].join("\n");
+}
+
+/** The zoom below which the labels stop being readable.
+ *
+ *  `cy.fit()` will shrink a graph until it fits whatever box it is given, and
+ *  a 46-node drawing fitted into a 560px panel is a field of grey rectangles:
+ *  the picture is technically complete and conveys nothing. Below this, the
+ *  drawing stops shrinking and overflows instead, and the frame says so —
+ *  a graph you must drag is more use than one you cannot read. */
+export const MIN_READABLE_ZOOM = 0.55;
+
+/** And a small graph is not blown up past a comfortable size either. */
+export const MAX_FIT_ZOOM = 1.2;
+
+/** Fit, but never below readable and never past comfortable.
+ *
+ *  Returns whether the floor bit, so the caller can offer the hint. */
+export function fitReadable(cy: Core, padding = 40): boolean {
+  cy.fit(undefined, padding);
+  if (cy.zoom() > MAX_FIT_ZOOM) {
+    cy.zoom(MAX_FIT_ZOOM);
+    cy.center();
+    return false;
+  }
+  if (cy.zoom() < MIN_READABLE_ZOOM) {
+    const box = cy.elements().boundingBox();
+    cy.zoom(MIN_READABLE_ZOOM);
+    cy.pan({
+      x: padding - box.x1 * MIN_READABLE_ZOOM,
+      y: padding - box.y1 * MIN_READABLE_ZOOM,
+    });
+    return true;
+  }
+  return false;
+}
+
+/** The stylesheet, lifted to module scope so it can be validated without a
+ *  renderer. Cytoscape checks every selector and style key when it builds a
+ *  graph, and jsdom has no canvas to build one on — so a headless instance
+ *  over this array is the only place a bad selector or an unknown property
+ *  is caught before a browser does it. */
+export const GRAPH_STYLE = [
+        {
+          // Every node is the same neutral card. Colour says one thing —
+          // which family — and the border style and the caption carry the
+          // rest, because a reader who cannot see colour, or who prints the
+          // PNG, must still be able to tell a claim from a finding.
+          selector: "node",
+          style: {
+            shape: "data(shape)" as never,
+            width: NODE_WIDTH,
+            height: NODE_HEIGHT,
+            "background-color": CANVAS.card,
+            "border-width": 1.5,
+            "border-color": "data(accent)",
+            label: "data(label)",
+            color: CANVAS.text,
+            "font-size": 10,
+            "line-height": 1.35,
+            "text-wrap": "wrap",
+            // A backstop, not the mechanism: the label is already fitted on
+            // measured width in `labelOf`. If that measurement is ever wrong
+            // this wraps inside the node rather than spilling across the
+            // canvas.
+            "text-max-width": `${LABEL_MAX_PX}px`,
+            "text-valign": "center",
+            "text-halign": "center",
+          },
+        },
+        // The story's spine gets a heavier outline: a reader's eye should land
+        // on what ran and where before it lands on what it touched.
+        { selector: "node.host, node.process", style: { "border-width": 2.5 } },
+        {
+          selector: "node.technique",
+          style: { width: 118, height: 44, "background-color": CANVAS.techniqueCard, color: CANVAS.mutedText },
+        },
+        {
+          // Room for ATT&CK's own name. "T1027.006" says nothing to anyone who
+          // has not memorised the catalogue.
+          selector: "node.technique.named",
+          style: { width: 196, height: 66, "text-max-width": `${TECHNIQUE_NAME_MAX_PX + 4}px` },
+        },
+        {
+          // A claim is visibly provisional, and says "claim" in its caption.
+          selector: "node.claimed",
+          style: { "border-style": "dashed", color: CANVAS.mutedText },
+        },
+        { selector: "node.group", style: { "border-style": "double", "border-width": 4 } },
+        { selector: "node.unparsed", style: { "border-style": "dotted", color: CANVAS.mutedText } },
+        { selector: "node.related", style: { opacity: 0.72 } },
+        {
+          // Threat intelligence flagged this value: the one alarm colour on
+          // the canvas, with "flagged" in the caption beside it.
+          selector: "node.flagged",
+          style: { "border-color": CANVAS.flagged, "border-width": 2.5, "background-color": "#2a1c21" },
+        },
+        {
+          selector: "edge",
+          style: {
+            label: "data(label)",
+            "font-size": 8.5,
+            color: CANVAS.edgeText,
+            "text-rotation": "autorotate" as never,
+            "text-background-color": CANVAS.background,
+            "text-background-opacity": 0.9,
+            "text-background-padding": "2px" as never,
+            "curve-style": "bezier",
+            "target-arrow-shape": "triangle",
+            "arrow-scale": 0.8,
+            width: "data(width)",
+            "line-color": CANVAS.edge,
+            "target-arrow-color": CANVAS.edge,
+          },
+        },
+        {
+          // Dashed means claimed. This is the distinction the whole feature
+          // rests on and it is not negotiable for visual balance.
+          selector: "edge.claimed",
+          style: { "line-style": "dashed", "line-dash-pattern": [5, 4] as never, opacity: 0.7 },
+        },
+        {
+          // A link this platform drew between two facts rather than read from
+          // one. Its own colour, and "(inferred)" in its label.
+          selector: "edge.inferred",
+          style: { "line-color": CANVAS.inferred, "target-arrow-color": CANVAS.inferred },
+        },
+        {
+          // The rules' techniques are context, not the story: quieter, and
+          // unlabelled, because "evidenced by" on twenty edges is noise.
+          selector: "edge.evidenced_by, edge.refines",
+          style: { opacity: 0.45, label: "" },
+        },
+        {
+          selector: "edge.muted-edge",
+          // `opacity` covers the arrow too; the typed subset of Cytoscape's
+          // style keys has no `target-arrow-opacity`.
+          style: { opacity: 0.06, label: "" },
+        },
+        {
+          selector: "node.band",
+          style: {
+            label: "data(label)",
+            "text-valign": "top",
+            "text-halign": "center",
+            "font-size": 11,
+            "font-weight": "bold",
+            color: CANVAS.mutedText,
+            "background-opacity": 0.05,
+            "background-color": FAMILIES.identity.accent,
+            "border-width": 1,
+            "border-color": "#495057",
+            "border-style": "dotted",
+            shape: "round-rectangle",
+            // Valid Cytoscape compound-node padding; absent from @types.
+            padding: 18,
+          } as never,
+        },
+        {
+          selector: "node.band-external",
+          style: { "background-color": FAMILIES.network.accent, "border-color": FAMILIES.network.accent },
+        },
+        {
+          selector: ".on-path",
+          style: { "line-color": "#FFD43B", "target-arrow-color": "#FFD43B", "z-index": 20 },
+        },
+        { selector: "node.on-path", style: { "border-color": "#FFD43B", "border-width": 4 } },
+        {
+          // The search's matches: a ring no other state uses, applied last so
+          // it wins over every one of them.
+          selector: "node.match",
+          style: { "border-color": CANVAS.match, "border-width": 4, "border-style": "solid", opacity: 1 },
+        },
+        {
+          selector: "node:selected",
+          style: { "border-color": CANVAS.focus, "border-width": 3, "border-style": "solid" },
+        },
+] as never;
 
 /** Ticks, lane labels and the untimed gutter, drawn over the canvas.
  *
@@ -268,6 +454,7 @@ export default function EntityGraph({
   banners,
   controls,
   footer,
+  bands: bandsProp,
 }: {
   data: EntityGraphData;
   subject: GraphSubject;
@@ -281,11 +468,22 @@ export default function EntityGraph({
   /** Anything that belongs under the drawing, such as the list of alerts it
    *  was drawn from. */
   footer?: React.ReactNode;
+  /** Group nodes into host and external bands in Narrative mode.
+   *
+   *  On a case the bands are the structure: many hosts, and which machine a
+   *  process ran on is the first question. One alert's correlation graph is
+   *  one host by construction, so a band around nearly every node is a box
+   *  that says nothing and costs the layout its width. */
+  bands?: boolean;
 }) {
+  const bandsEnabled = bandsProp ?? true;
   const [mode, setMode] = useState<Mode>("narrative");
   const [selected, setSelected] = useState<CaseGraphNode | null>(null);
   const [pathOnly, setPathOnly] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
+  const [query, setQuery] = useState("");
+  /** The drawing hit its readability floor and overflows the frame. */
+  const [overflowing, setOverflowing] = useState(false);
   const [timelinePlan, setTimelinePlan] = useState<TimelinePlan | null>(null);
   const container = useRef<HTMLDivElement | null>(null);
   const frame = useRef<HTMLDivElement | null>(null);
@@ -307,49 +505,37 @@ export default function EntityGraph({
     return canvasMeasurer(`10px ${family}`) || approximateMeasurer();
   }, []);
 
+  /** Which nodes the search box matches.
+   *
+   *  Over the label and the technique name, case-folded, substring — the
+   *  question an analyst brings to a graph is "is this hash in here", and a
+   *  fuzzy match would answer a question they did not ask. Matches get a ring
+   *  no other state uses; nothing is hidden, because a graph that removes what
+   *  does not match stops being a picture of the incident.
+   */
+  const matches = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return new Set<string>();
+    const found = new Set<string>();
+    (data?.nodes || []).forEach((node) => {
+      const attrs = (node.attrs || {}) as Record<string, unknown>;
+      const hay = [
+        node.label,
+        typeof attrs.short_name === "string" ? attrs.short_name : "",
+        node.kind,
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (hay.includes(needle)) found.add(node.id);
+    });
+    return found;
+  }, [data, query]);
+
   const byId = useMemo(() => {
     const map = new Map<string, CaseGraphNode>();
     (data?.nodes || []).forEach((n) => map.set(n.id, n));
     return map;
   }, [data]);
-
-  /** The earliest tactic that touched each node, walked outward from the
-   *  techniques so a process takes the tactic of the step it belongs to.
-   *
-   *  This tints nodes. It does not place them: Narrative is laid out by dagre
-   *  `rankDir: "LR"` from the graph's own structure, and there are no tactic
-   *  columns. Comments here used to say there were, which is how a module
-   *  got built for an axis that does not exist — see
-   *  docs/problems/tactic-columns-are-not-drawn.md. */
-  const tacticOrder = useMemo<string[]>(
-    () => ((data?.attack as { tactic_order?: string[] } | undefined)?.tactic_order) || [],
-    [data],
-  );
-
-  const tacticByNode = useMemo(() => {
-    const out = new Map<string, string>();
-    if (!data) return out;
-    const rank = new Map(tacticOrder.map((t, i) => [t, i]));
-    data.nodes
-      .filter((n) => n.kind === "technique")
-      .forEach((technique) => {
-        // Resolved server-side against the pinned catalogue. Absent only when
-        // the id is not ATT&CK's, which is a finding and stays uncoloured
-        // rather than being guessed into a tactic.
-        const tactic = String(technique.attrs?.tactic || "");
-        if (tactic) out.set(technique.id, tactic);
-      });
-    // One hop back along every edge that reaches a technique.
-    data.edges.forEach((edge) => {
-      const tactic = out.get(edge.target);
-      if (!tactic) return;
-      const held = out.get(edge.source);
-      if (!held || (rank.get(tactic) ?? 99) < (rank.get(held) ?? 99)) {
-        out.set(edge.source, tactic);
-      }
-    });
-    return out;
-  }, [data, tacticOrder]);
 
   /** The causal path from the entry node to the highest-value asset touched. */
   const highlighted = useMemo(() => {
@@ -399,7 +585,7 @@ export default function EntityGraph({
     // The rules, and why each exists, are in `bands.ts` — extracted so they
     // can be tested without a browser.
     const bands =
-      mode === "narrative"
+      bandsEnabled && mode === "narrative"
         ? planBands(data.nodes, visible)
         : { parentOf: new Map<string, string>(), drawn: [], labelOf: new Map<string, string>() };
     const parentOf = bands.parentOf;
@@ -410,10 +596,15 @@ export default function EntityGraph({
       });
     });
 
+    // Lighter for what only a neighbour saw — but only when something else in
+    // the drawing was seen by this alert. With no neighbour drawn, nothing is
+    // dimmed, so a graph of one alert never looks half-evidenced.
+    const mixed = data.nodes.some((n) => n.anchor === false);
+
     data.nodes.forEach((node) => {
       if (!visible.has(node.id)) return;
-      const kind = KIND[node.kind] || KIND.technique;
-      const tactic = tacticByNode.get(node.id) || "";
+      const look = kindLook(node.kind);
+      const attrs = (node.attrs || {}) as Record<string, unknown>;
       const parent = parentOf.get(node.id);
       out.push({
         data: {
@@ -421,31 +612,25 @@ export default function EntityGraph({
           label: labelOf(node, measure),
           kind: node.kind,
           parent,
-          tacticColour: tactic
-            ? `hsl(${(Math.max(tacticOrder.indexOf(tactic), 0) * 29) % 360} 62% 48%)`
-            : "#868E96",
-          typeColour: kind.color,
-          shape: kind.shape,
-          risk: riskColour(node.severity, node.severity_rated !== false),
-          // An ATT&CK id this release has retired. A second, non-colour
-          // channel for the word already on the caption line.
-          retired: (node.attrs as Record<string, unknown> | undefined)?.retired === true ? 1 : 0,
-          claimed: node.status === "claimed" ? 1 : 0,
+          // The one thing colour says: which family this belongs to. Severity
+          // is a word in the panel and the header, not a fourth meaning on a
+          // channel already carrying type, claim and match.
+          accent: accentOf(node.kind),
+          shape: look.shape,
           onPath: highlighted.has(node.id) ? 1 : 0,
           pivots: node.pivot_alerts || 0,
-          tactic,
         },
         classes: [
           node.status === "claimed" ? "claimed" : "corroborated",
           highlighted.has(node.id) ? "on-path" : "",
-          node.attrs?.group ? "group" : "",
-          // Only a neighbouring alert saw this one. Drawn, because it is the
-          // context the picture exists for, but never at the same weight as
-          // what this alert itself witnessed. Absent on a case graph, where
-          // every alert belongs to the set equally — so the styling turns
-          // itself on from the data rather than from a flag a caller has to
-          // remember to pass.
-          node.anchor === false ? "not-anchor" : "",
+          attrs.group ? "group" : "",
+          attrs.flagged ? "flagged" : "",
+          // Drawn, because it is the context the picture exists for, but never
+          // at the same weight as what this alert itself witnessed.
+          mixed && node.anchor === false ? "related" : "",
+          node.kind,
+          typeof attrs.short_name === "string" && attrs.short_name ? "named" : "",
+          matches.has(node.id) ? "match" : "",
         ]
           .filter(Boolean)
           .join(" "),
@@ -454,12 +639,16 @@ export default function EntityGraph({
 
     data.edges.forEach((edge, index) => {
       if (!visible.has(edge.source) || !visible.has(edge.target)) return;
+      const attrs = (edge.attrs || {}) as Record<string, unknown>;
+      const verb = edgeVerb(edge.kind);
       out.push({
         data: {
           id: `e${index}`,
           source: edge.source,
           target: edge.target,
-          label: edge.kind.replace(/_/g, " "),
+          // A verb, so the drawing reads as a sentence; and an inferred link
+          // says so in the label as well as in its colour.
+          label: attrs.inferred ? `${verb} (inferred)` : verb,
           width: Math.min(6, 1 + Math.log2(Math.max(1, edge.witness_count))),
           onPath:
             highlighted.has(edge.source) && highlighted.has(edge.target) ? 1 : 0,
@@ -467,14 +656,15 @@ export default function EntityGraph({
         classes: [
           edge.status === "claimed" ? "claimed" : "corroborated",
           highlighted.has(edge.source) && highlighted.has(edge.target) ? "on-path" : "",
-          edge.anchor === false ? "not-anchor" : "",
+          attrs.inferred ? "inferred" : "",
+          edge.kind,
         ]
           .filter(Boolean)
           .join(" "),
       });
     });
     return out;
-  }, [data, mode, tacticByNode, highlighted, pathOnly]);
+  }, [data, mode, highlighted, pathOnly, measure, matches, bandsEnabled]);
 
   useEffect(() => {
     if (!container.current || !data || !elements.length) return;
@@ -483,120 +673,7 @@ export default function EntityGraph({
       container: container.current,
       elements,
       wheelSensitivity: 0.2,
-      style: [
-        {
-          // A retired ATT&CK id, in a channel that survives monochrome and
-          // colour-blindness. `border-color` already carries severity, so
-          // only the style is free to say this.
-          selector: "node[retired = 1]",
-          style: { "border-style": "dashed" },
-        },
-        {
-          selector: "node",
-          style: {
-            label: "data(label)",
-            "text-wrap": "wrap",
-            // A backstop, not the mechanism. The name line is already fitted
-            // on measured width in `labelOf`; if that measurement is ever
-            // wrong this wraps the label inside the node instead of letting
-            // it spill across the canvas.
-            "text-max-width": `${LABEL_MAX_PX}px`,
-            "text-valign": "center",
-            "font-size": 10,
-            "line-height": 1.25,
-            color: "#fff",
-            shape: "data(shape)" as never,
-            width: 104,
-            height: 44,
-            // Colour by tactic in Narrative, by entity type elsewhere —
-            // never both at once, or the two meanings compete.
-            "background-color":
-              mode === "narrative" ? "data(tacticColour)" : "data(typeColour)",
-            "border-width": 3,
-            "border-color": "data(risk)",
-          },
-        },
-        {
-          // A claim is visibly provisional: hollow, dimmed, dashed border.
-          selector: "node.claimed",
-          style: {
-            "background-opacity": 0.28,
-            "border-style": "dashed",
-            color: "#E9ECEF",
-            "text-outline-width": 0,
-          },
-        },
-        {
-          selector: "node.group",
-          style: { "border-style": "double", "font-weight": "bold" },
-        },
-        {
-          selector: "edge.muted-edge",
-          // `opacity` covers the arrow too; the typed subset of Cytoscape's
-          // style keys has no `target-arrow-opacity`, and reaching past the
-          // types to set it would buy nothing here.
-          style: { opacity: 0.06, label: "" },
-        },
-        {
-          selector: "node.band",
-          style: {
-            label: "data(label)",
-            "text-valign": "top",
-            "text-halign": "center",
-            "font-size": 11,
-            "font-weight": "bold",
-            color: "#868E96",
-            "background-opacity": 0.05,
-            "background-color": "#4C6EF5",
-            "border-width": 1,
-            "border-color": "#495057",
-            "border-style": "dotted",
-            shape: "round-rectangle",
-            // Valid Cytoscape compound-node padding; absent from @types.
-            padding: 18,
-          } as never,
-        },
-        {
-          selector: "node.band-external",
-          style: { "background-color": "#C2255C", "border-color": "#C2255C" },
-        },
-        {
-          selector: "edge",
-          style: {
-            label: "data(label)",
-            "font-size": 8,
-            color: "#868E96",
-            "text-background-opacity": 0,
-            "curve-style": "bezier",
-            "target-arrow-shape": "triangle",
-            width: "data(width)",
-            "line-color": "#495057",
-            "target-arrow-color": "#495057",
-          },
-        },
-        {
-          // Dashed means claimed. This is the distinction the whole feature
-          // rests on and it is not negotiable for visual balance.
-          selector: "edge.claimed",
-          style: { "line-style": "dashed", opacity: 0.55 },
-        },
-        {
-          // Context from a neighbouring alert: present, legible, and clearly
-          // not this alert's own observation. Opacity rather than a colour,
-          // because colour already carries tactic, entity type and severity
-          // and a fourth meaning on it would be unreadable.
-          selector: ".not-anchor",
-          style: { opacity: 0.45 },
-        },
-        {
-          selector: ".on-path",
-          style: { "line-color": "#FFD43B", "target-arrow-color": "#FFD43B", "z-index": 20 },
-        },
-        {
-          selector: "node.on-path",
-          style: { "border-color": "#FFD43B", "border-width": 4 },
-        },
-      ],
+      style: GRAPH_STYLE,
       layout: { name: "preset" },
     });
     cyRef.current = cy;
@@ -626,11 +703,11 @@ export default function EntityGraph({
       // with every edge on it is a mesh, because the axis already carries the
       // ordering the edges would show.
       cy.edges().addClass("muted-edge");
-      cy.fit(undefined, 40);
+      setOverflowing(fitReadable(cy));
     } else {
       setTimelinePlan(null);
       cy.layout(layout as never).run();
-      cy.fit(undefined, 40);
+      setOverflowing(fitReadable(cy));
     }
 
     cy.on("tap", "node", (event) => {
@@ -668,7 +745,8 @@ export default function EntityGraph({
   }, []);
 
   const fitToView = useCallback(() => {
-    cyRef.current?.fit(undefined, 40);
+    const cy = cyRef.current;
+    if (cy) setOverflowing(fitReadable(cy));
   }, []);
 
   /** Resize the canvas to its frame without moving the drawing.
@@ -699,7 +777,7 @@ export default function EntityGraph({
       if (fitOnNextResize.current) {
         fitOnNextResize.current = false;
         if (!selectedRef.current) {
-          cy.fit(undefined, 40);
+          setOverflowing(fitReadable(cy));
           return;
         }
       }
@@ -905,6 +983,35 @@ export default function EntityGraph({
           </button>
         </div>
 
+        {/* The question an analyst brings to a graph is "is this hash in
+            here". Matches get a ring; nothing is hidden, because a graph that
+            removes what does not match stops being a picture of the incident
+            and starts being a picture of the query. */}
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Find a file, process, hash, address…"
+            aria-label="Find a node in this graph"
+            style={{
+              flex: "0 1 320px",
+              fontSize: 11,
+              padding: "5px 10px",
+              borderRadius: 999,
+              border: `1px solid ${query && !matches.size ? CANVAS.flagged : "var(--border)"}`,
+              background: "transparent",
+              color: "var(--text, inherit)",
+            }}
+          />
+          {query ? (
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {matches.size
+                ? `${matches.size} node${matches.size === 1 ? "" : "s"} ringed`
+                : "nothing in this graph matches"}
+            </span>
+          ) : null}
+        </div>
+
         <div
           style={{
             display: "grid",
@@ -920,7 +1027,10 @@ export default function EntityGraph({
                 height: "100%",
                 border: "1px solid var(--border)",
                 borderRadius: 8,
-                background: "var(--surface-sunken, #101113)",
+                // Its own ground in both themes: the canvas is a picture, it
+                // is exported as one, and a figure that changes colour with
+                // the reader's settings cannot be described in a report.
+                background: CANVAS.background,
               }}
             />
             {/* The axis, drawn over the canvas rather than as graph nodes.
@@ -929,6 +1039,26 @@ export default function EntityGraph({
                 and an analyst would be able to select a tick. */}
             {mode === "timeline" && timelinePlan ? (
               <TimelineAxis plan={timelinePlan} />
+            ) : null}
+            {/* The drawing would not fit without going past the point its
+                labels can be read, so it overflows and says so. A graph you
+                must drag is more use than a field of grey rectangles. */}
+            {overflowing ? (
+              <div
+                style={{
+                  position: "absolute",
+                  left: 10,
+                  bottom: 8,
+                  fontSize: 11,
+                  color: CANVAS.mutedText,
+                  background: `${CANVAS.background}e6`,
+                  padding: "3px 8px",
+                  borderRadius: 6,
+                  pointerEvents: "none",
+                }}
+              >
+                ✥ Drag to see the rest: shrinking further would make it unreadable.
+              </div>
             ) : null}
           </div>
           {selected ? (
@@ -944,8 +1074,10 @@ export default function EntityGraph({
 
         <Legend
           counts={data.counts}
-          mode={mode}
           showsNeighbours={data.nodes.some((n) => n.anchor === false)}
+          showsInferred={data.edges.some(
+            (e) => (e.attrs as Record<string, unknown> | undefined)?.inferred === true,
+          )}
         />
       </div>
 
@@ -1056,51 +1188,89 @@ export function Banners({
   );
 }
 
-function Legend({
+export function Legend({
   counts,
-  mode,
   showsNeighbours,
+  showsInferred,
 }: {
   counts: Record<string, number>;
-  mode: Mode;
-  /** Whether anything in the drawing came from an alert other than the one
-   *  being looked at. A dimmed node with nothing explaining the dimming reads
-   *  as a rendering fault. */
+  /** Whether anything drawn came from an alert other than the one being
+   *  looked at. A dimmed node with nothing explaining the dimming reads as a
+   *  rendering fault. */
   showsNeighbours: boolean;
+  /** Whether any link was drawn by this platform rather than read from a
+   *  sensor field. An amber edge nobody can decode is worse than none. */
+  showsInferred: boolean;
 }) {
+  // One swatch per family, with the kinds actually drawn named under it, so
+  // the legend says what is in *this* picture rather than what the renderer
+  // can draw in general.
+  const drawn = (family: Family) =>
+    Object.entries(KINDS)
+      .filter(([kind, look]) => look.family === family && counts[kind])
+      .map(([kind]) => kind);
+
   return (
-    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 11, alignItems: "center" }}>
-      {Object.entries(KIND)
-        .filter(([kind]) => counts[kind])
-        .map(([kind, spec]) => (
-          <span key={kind} style={{ color: "var(--text-muted)" }}>
-            <span style={{ color: mode === "narrative" ? "var(--text-muted)" : spec.color }}>
-              {spec.glyph}
-            </span>{" "}
-            {spec.caption} {counts[kind]}
-          </span>
-        ))}
-      <span style={{ flex: 1 }} />
-      <span style={{ color: "var(--text-muted)" }}>— solid: corroborated</span>
-      <span style={{ color: "var(--text-muted)" }}>
-        <span style={{ letterSpacing: 2 }}>┄</span> dashed: claimed
-      </span>
-      {mode === "narrative" ? (
-        <span style={{ color: "var(--text-subtle)" }}>colour = tactic</span>
-      ) : (
-        <span style={{ color: "var(--text-subtle)" }}>colour = entity type</span>
-      )}
-      <span style={{ color: UNRATED_ARC }} title="The alert's source states no severity. That is a gap in our coverage, not a quiet alert.">
-        ◯ unrated severity
-      </span>
-      {showsNeighbours ? (
-        <span
-          style={{ color: "var(--text-subtle)", opacity: 0.6 }}
-          title="Witnessed only by another alert on this host, not by the alert you are looking at."
-        >
-          faded: a neighbouring alert saw it, not this one
+    <div style={{ display: "grid", gap: 6, fontSize: 11 }}>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
+        {(Object.keys(FAMILIES) as Family[]).map((family) => {
+          const kinds = drawn(family);
+          if (!kinds.length) return null;
+          const total = kinds.reduce((n, kind) => n + (counts[kind] || 0), 0);
+          return (
+            <span
+              key={family}
+              style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)" }}
+              title={kinds.map((k) => `${counts[k]} ${k.replace(/_/g, " ")}`).join(", ")}
+            >
+              <span
+                aria-hidden
+                style={{
+                  width: 13,
+                  height: 13,
+                  borderRadius: 3,
+                  background: CANVAS.card,
+                  border: `1.5px solid ${FAMILIES[family].accent}`,
+                }}
+              />
+              {FAMILIES[family].label} {total}
+            </span>
+          );
+        })}
+      </div>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", color: "var(--text-muted)" }}>
+        <span>
+          <span style={{ color: CANVAS.edge }}>──</span> sensor field
         </span>
-      ) : null}
+        <span>
+          <span style={{ color: CANVAS.edge, letterSpacing: 1 }}>┄┄</span> claim: parsed or
+          inferred
+        </span>
+        {showsInferred ? (
+          <span>
+            <span style={{ color: CANVAS.inferred }}>──</span> link we inferred
+          </span>
+        ) : null}
+        {showsNeighbours ? (
+          <span style={{ opacity: 0.72 }}>
+            <span
+              aria-hidden
+              style={{
+                display: "inline-block",
+                width: 13,
+                height: 13,
+                borderRadius: 3,
+                border: "1.5px solid var(--text-muted)",
+                verticalAlign: "-2px",
+                marginRight: 4,
+              }}
+            />
+            seen only by a related alert or the investigation
+          </span>
+        ) : null}
+        <span style={{ flex: 1 }} />
+        <span style={{ color: "var(--text-subtle)" }}>thicker edge = more alerts agree</span>
+      </div>
     </div>
   );
 }
@@ -1150,12 +1320,27 @@ function Detail({
         </button>
       </div>
       <div style={{ color: "var(--text-muted)", marginTop: 2 }}>
-        {KIND[node.kind]?.caption || node.kind} ·{" "}
+        {kindLook(node.kind).caption} ·{" "}
         <span style={{ color: node.status === "claimed" ? "#F59F00" : "#2B8A3E" }}>
           {node.status}
         </span>{" "}
         <span style={{ color: "var(--text-subtle)" }}>({node.basis})</span>
       </div>
+      {/* What the basis means, rather than only its name. "parsed" is the
+          difference between a string a sensor reported and one this platform
+          read out of free text, and nobody should have to know our vocabulary
+          to see it. */}
+      {BASIS_WORDS[node.basis] ? (
+        <div style={{ marginTop: 6, color: "var(--text-subtle)", lineHeight: 1.5 }}>
+          {BASIS_WORDS[node.basis]}
+        </div>
+      ) : null}
+      {originWord(node) === "investigation" ? (
+        <div style={{ marginTop: 6, color: "var(--text-subtle)", lineHeight: 1.5 }}>
+          Named by an event this platform retrieved around the alert, not by
+          the alert itself.
+        </div>
+      ) : null}
       {technique ? (
         <TechniquePanel attrs={(node.attrs || {}) as Record<string, unknown>} />
       ) : null}
@@ -1185,8 +1370,8 @@ function Detail({
         severity:{" "}
         {node.severity_rated === false || node.severity == null ? (
           <span
-            style={{ color: UNRATED_ARC }}
-            title="No alert touching this entity came from a source that states a severity."
+            style={{ color: SEVERITY_COLOURS.unrated }}
+            title="No alert touching this entity came from a source that states a severity. That is a gap in coverage, not a quiet alert."
           >
             unrated
           </span>

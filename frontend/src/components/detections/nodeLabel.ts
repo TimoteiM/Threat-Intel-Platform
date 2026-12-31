@@ -68,6 +68,60 @@ export function fitToWidth(text: string, maxPx: number, measure: Measure): strin
 }
 
 /**
+ * `text` broken on spaces into at most `maxLines` lines that each fit `maxPx`.
+ *
+ * For an ATT&CK technique's name, which is the one label here worth two lines:
+ * "Obfuscated Files or Information: HTML Smuggling" says what the technique is
+ * and the id alone says nothing to anyone who has not memorised the
+ * catalogue. The last line is fitted with an ellipsis; earlier ones break
+ * between words.
+ */
+export function wrapToWidth(
+  text: string,
+  maxPx: number,
+  maxLines: number,
+  measure: Measure,
+): string[] {
+  const words = String(text ?? "").split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  while (words.length && lines.length < maxLines - 1) {
+    let line = words.shift() as string;
+    while (words.length && measure(`${line} ${words[0]}`) <= maxPx) {
+      line += ` ${words.shift()}`;
+    }
+    lines.push(fitToWidth(line, maxPx, measure));
+  }
+  if (words.length) lines.push(fitToWidth(words.join(" "), maxPx, measure));
+  return lines;
+}
+
+/**
+ * Caption parts joined with " · " into lines that fit `maxPx`, broken only
+ * *between* parts.
+ *
+ * Every word of a caption carries meaning — "claim", "investigation",
+ * "flagged" — so none of them may be cut with an ellipsis. A caption reading
+ * "cla…" would turn the one distinction this graph must never blur into
+ * noise, so the parts wrap onto another line instead.
+ */
+export function captionLines(
+  parts: string[],
+  maxPx: number,
+  measure: Measure,
+): string[] {
+  const lines: string[] = [];
+  for (const part of parts.filter(Boolean)) {
+    const last = lines[lines.length - 1];
+    if (last !== undefined && measure(`${last} · ${part}`) <= maxPx) {
+      lines[lines.length - 1] = `${last} · ${part}`;
+    } else {
+      lines.push(part);
+    }
+  }
+  return lines;
+}
+
+/**
  * A measurer backed by the browser's own text metrics.
  *
  * `font` is a CSS font shorthand — "10px <family>" — and must be the font the
